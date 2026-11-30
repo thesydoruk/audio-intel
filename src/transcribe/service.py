@@ -100,11 +100,10 @@ class Transcriber:
         per_request_workers = cfg.whisper_parallel_workers
         whisper_pool_size = per_request_workers * concurrent
         log.info(
-            "Loading %d Whisper model cop%s of %s (device=%s, compute=%s, "
-            "%d concurrent request(s), %d worker(s) per request)",
-            whisper_pool_size,
-            "y" if whisper_pool_size == 1 else "ies",
+            "Loading Whisper %s with %d decode worker(s) sharing one copy of the weights "
+            "(device=%s, compute=%s, %d concurrent request(s), %d worker(s) per request)",
             cfg.model,
+            whisper_pool_size,
             cfg.device,
             cfg.compute_type,
             concurrent,
@@ -115,7 +114,7 @@ class Transcriber:
         self._hallucination = HallucinationConfig.from_config(cfg)
         if not cfg.hallucination_filter:
             log.info("Hallucination filter disabled (dry run: segments annotated, none dropped)")
-        log.info("Whisper model%s loaded", "" if whisper_pool_size == 1 else " copies")
+        log.info("Whisper model loaded")
 
         self._vad = VadPipeline.from_server(cfg)
         self._vad.ensure_ready(concurrent)
