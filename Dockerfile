@@ -20,7 +20,22 @@ ENV DEBIAN_FRONTEND=noninteractive \
     # Separation jobs (inputs, tracks, results) get a mount of their own.
     JOBS_DIR=/var/lib/jobs
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# archive.ubuntu.com and security.ubuntu.com go down now and then (2026-11-30:
+# unreachable from GitHub runners and from home alike). apt-get update only warns
+# then, and the install fails to find any package. When either host cannot be
+# fetched, the build switches the Ubuntu sources to UBUNTU_MIRROR and updates again.
+ARG UBUNTU_MIRROR=http://azure.archive.ubuntu.com/ubuntu
+RUN apt-get update -o Acquire::http::Timeout=20 -o Acquire::Retries=1 2>&1 \
+        | tee /tmp/apt-update.log \
+    && if grep -qE '^(W|E): Failed to fetch https?://(archive|security)\.ubuntu\.com' /tmp/apt-update.log; then \
+        echo "Ubuntu archive unreachable; using ${UBUNTU_MIRROR}"; \
+        for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do \
+            [ ! -f "$f" ] || sed -i -E "s#https?://(archive|security)\.ubuntu\.com/ubuntu/?#${UBUNTU_MIRROR}/#g" "$f"; \
+        done; \
+        apt-get update; \
+       fi \
+    && rm -f /tmp/apt-update.log \
+    && apt-get install -y --no-install-recommends \
         python3 python3-pip python3-venv curl wget ca-certificates ffmpeg \
         # torchcodec's FFmpeg 6 loader links libpython3.12.so, absent from the venv python.
         libpython3.12 \
