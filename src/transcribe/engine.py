@@ -1,15 +1,18 @@
 """Unified faster-whisper transcription for the HTTP service.
 
-``WhisperEngine`` owns a :class:`~audio_intel.common.model_pool.ModelPool` so
-parallel chunk workers each get their own model copy without reloading.
+``WhisperEngine`` loads the weights once and runs parallel chunk workers on
+CTranslate2's own workers (``num_workers``), which share those weights on the
+device. Separate ``WhisperModel`` copies cost ~0.9 GB of VRAM each for
+large-v3-turbo int8_float16; extra workers on one model cost only their
+decode workspace.
 """
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from typing import Any
 
-from audio_intel.common.model_pool import ModelPool
 from audio_intel.config import Config
 from audio_intel.transcribe.segments import segment_from_whisper
 from audio_intel.types import SpeechSegment
@@ -68,7 +71,17 @@ class WhisperEngine:
 
     def __init__(self, runtime: WhisperRuntime) -> None:
         self.runtime = runtime
-        self._pool = ModelPool(self._create_model)
+        self._model: WhisperModel | None = None
+        self._workers = 0
+        # One slot per CTranslate2 worker: a caller past the last free worker
+        # waits here, as it used to wait for a free model copy.
+        self._slots = threading.Semaphore(0)
+        self._init_lock = threading.Lock()
+
+    @property
+    def workers(self) -> int:
+        """Number of parallel decode workers the loaded model was built with."""
+        return self._workers
 
     @staticmethod
     def validate_cuda(device: str) -> None:
@@ -83,15 +96,31 @@ class WhisperEngine:
             raise RuntimeError("whisper.device is 'cuda' but no CUDA GPU is available")
 
     def ensure_workers(self, num_workers: int = 1) -> None:
-        """Pre-load ``num_workers`` Whisper models (validates CUDA first)."""
-        self.validate_cuda(self.runtime.device)
-        self._pool.ensure_ready(num_workers)
+        """Load the model with at least ``num_workers`` decode workers (validates CUDA first).
 
-    def _create_model(self) -> WhisperModel:
+        Idempotent. CTranslate2 fixes the worker count at load time, so growing
+        it loads a model with the larger count and swaps it in; decodes already
+        running finish on the old one, which is freed when they let go of it.
+        """
+        num_workers = max(1, num_workers)
+        if self._model is not None and self._workers >= num_workers:
+            return
+        self.validate_cuda(self.runtime.device)
+        with self._init_lock:
+            if self._model is not None and self._workers >= num_workers:
+                return
+            self._model = self._create_model(num_workers)
+            added = num_workers - self._workers
+            self._workers = num_workers
+            for _ in range(added):
+                self._slots.release()
+
+    def _create_model(self, num_workers: int) -> WhisperModel:
         kwargs: dict[str, Any] = {
             "device": self.runtime.device,
             "compute_type": self.runtime.compute_type,
             "cpu_threads": self.runtime.cpu_threads,
+            "num_workers": num_workers,
         }
         if self.runtime.download_root:
             kwargs["download_root"] = self.runtime.download_root
@@ -111,8 +140,12 @@ class WhisperEngine:
         ``time_offset`` shifts segment timestamps when the clip is a slice of a longer file.
         ``word_timestamps`` overrides the runtime default (disabled when CTC will replace words).
         """
-        model = self._pool.acquire()
+        if self._model is None:
+            self.ensure_workers(1)
+        self._slots.acquire()
         try:
+            model = self._model
+            assert model is not None
             return self._decode(
                 model,
                 clip,
@@ -122,7 +155,7 @@ class WhisperEngine:
                 word_timestamps=word_timestamps,
             )
         finally:
-            self._pool.release(model)
+            self._slots.release()
 
     def _decode(
         self,

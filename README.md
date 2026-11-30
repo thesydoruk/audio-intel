@@ -84,7 +84,7 @@ docker run -d --name audio-intel --gpus all --restart unless-stopped \
   -v audio-intel-jobs:/var/lib/jobs \
   -e HF_HOME=/var/lib/whisper -e TORCH_HOME=/var/lib/whisper/torch \
   -e JOBS_DIR=/var/lib/jobs \
-  ghcr.io/thesydoruk/audio-intel:2.3.1
+  ghcr.io/thesydoruk/audio-intel:2.4.0
 ```
 
 The named volumes keep downloaded models (Whisper, pyannote, PANNs, BS-RoFormer) and separation
@@ -96,7 +96,7 @@ curl http://localhost:8080/health
 ```
 
 ```json
-{"status": "ok", "version": "2.3.1", "model": "large-v3", "diarization_enabled": false,
+{"status": "ok", "version": "2.4.0", "model": "large-v3", "diarization_enabled": false,
  "speaker_embedding_model": null, "alignment_enabled": false}
 ```
 
@@ -226,7 +226,7 @@ delete the downloaded models:
 
 ```bash
 docker rm -f audio-intel
-docker rmi ghcr.io/thesydoruk/audio-intel:2.3.1
+docker rmi ghcr.io/thesydoruk/audio-intel:2.4.0
 docker volume rm audio-intel-models audio-intel-panns audio-intel-jobs   # models and jobs (optional)
 ```
 
@@ -291,15 +291,16 @@ over `.env`. Every variable is documented with its values and effect in
 | `SEPARATE_EMBEDDINGS`      | `wespeaker` | Voice model of the separation pipeline: `wespeaker` reuses the service's, `speechbrain_ecapa` loads a second one |
 | `JOBS_RESULT_TTL_H`        | `24`        | Hours a finished job's tracks and result are kept                                                                |
 | `MAX_QUEUED_REQUESTS`      | `8`         | Requests allowed to wait; beyond that the server answers `503`                                                   |
-| `ASR_PARALLEL_WORKERS`     | `1`         | Whisper copies per request: faster on long files, more VRAM                                                      |
+| `ASR_PARALLEL_WORKERS`     | `1`         | Whisper decode workers per request: faster on long files, a little more VRAM                                     |
 | `SPEAKERS_ENABLED`         | `0`         | Load diarization (needs `HF_TOKEN`, see above)                                                                   |
 | `SOUND_EVENTS_ENABLED`     | `1`         | Load PANNs for sound events                                                                                      |
 | `WORD_ALIGN_ENABLED`       | `0`         | Load WhisperX CTC alignment models                                                                               |
 | `AUDIO_INTEL_PORT`         | `8080`      | HTTP port                                                                                                        |
 
-Model copies multiply: `MAX_CONCURRENT_REQUESTS × ASR_PARALLEL_WORKERS` Whisper copies stay
-loaded, and the same product applies to `SPEAKERS_PARALLEL_WORKERS` / `SPEAKERS_EMBED_WORKERS`.
-Lower them first if you run out of VRAM.
+Whisper loads its weights once and runs `MAX_CONCURRENT_REQUESTS × ASR_PARALLEL_WORKERS`
+CTranslate2 decode workers on them, so more workers cost only decode workspace, not another
+~0.9 GB copy of the model. `SPEAKERS_PARALLEL_WORKERS` / `SPEAKERS_EMBED_WORKERS` still
+multiply by `MAX_CONCURRENT_REQUESTS` as separate diarization model copies.
 
 Variable groups:
 
