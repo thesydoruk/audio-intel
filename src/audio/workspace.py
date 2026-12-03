@@ -2,7 +2,9 @@
 
 ``MediaWorkspace`` decodes the upload once into ``whisper_16k.wav`` so Whisper, VAD,
 alignment, diarization and sound events all read the same PCM without repeated
-ffmpeg calls.
+ffmpeg calls. A plain audio file is decoded inside the process; video, files with
+several streams and anything the in-process decoder refuses go through the ``ffmpeg``
+program.
 """
 
 from __future__ import annotations
@@ -17,7 +19,12 @@ from types import TracebackType
 
 import numpy as np
 import soundfile as sf
-from audio_intel.audio.decode import SAMPLE_RATE, load_audio_window, probe_media_duration
+from audio_intel.audio.decode import (
+    SAMPLE_RATE,
+    decode_to_wav_in_process,
+    load_audio_window,
+    probe_media_duration,
+)
 
 log = logging.getLogger("audio-intel")
 
@@ -121,22 +128,24 @@ class MediaWorkspace:
 
         root = Path(tempfile.mkdtemp(prefix="audio-intel-"))
         try:
-            # Only a hint for the decode timeout: streams without a container
-            # duration report nothing, and the prepared WAV is the real timeline.
-            source_duration_s = _probe_duration_or_zero(source_path)
             whisper_16k = root / WHISPER_WAV_NAME
-            log.info(
-                "Preparing media workspace: %s (%.1fs) → %s",
-                source_path.name,
-                source_duration_s,
-                root,
-            )
-
-            convert_to_wavs(
-                source_path,
-                [(whisper_16k, SAMPLE_RATE)],
-                timeout_s=convert_timeout_s(source_duration_s),
-            )
+            if decode_to_wav_in_process(source_path, whisper_16k, sample_rate=SAMPLE_RATE):
+                log.info("Preparing media workspace: %s → %s", source_path.name, root)
+            else:
+                # Only a hint for the decode timeout: streams without a container
+                # duration report nothing, and the prepared WAV is the real timeline.
+                source_duration_s = _probe_duration_or_zero(source_path)
+                log.info(
+                    "Preparing media workspace: %s (%.1fs) → %s",
+                    source_path.name,
+                    source_duration_s,
+                    root,
+                )
+                convert_to_wavs(
+                    source_path,
+                    [(whisper_16k, SAMPLE_RATE)],
+                    timeout_s=convert_timeout_s(source_duration_s),
+                )
 
             # Container probe can be slightly longer than the decoded WAV; VAD must
             # use the prepared whisper timeline or the last window seeks past EOF.

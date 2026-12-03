@@ -7,9 +7,10 @@ timeline by :mod:`audio_intel.events.framewise`.
 
 Longer audio is cut into 10 s windows that overlap by ``SOUND_EVENTS_OVERLAP_S``; a
 shorter last window (or a short take) is padded with silence to 10 s, as the model was
-trained, and the frames past its real end are dropped. Windows of one request run in
-batches of ``SOUND_EVENTS_BATCH_WINDOWS`` on one model copy; concurrent requests each
-borrow a copy of their own (``MAX_CONCURRENT_REQUESTS`` copies).
+trained, and the frames past its real end are dropped. One copy of the model serves
+every request: a worker thread runs the windows that concurrent requests have queued as
+one batch of up to ``SOUND_EVENTS_BATCH_WINDOWS`` (see
+:mod:`audio_intel.common.micro_batch`), so many short takes share a forward pass.
 
 The checkpoint is downloaded on first use from PretrainedSED's GitHub release into
 ``MODEL_CACHE_DIR/sound-events`` and checked against its SHA-256, unless
@@ -21,13 +22,14 @@ from __future__ import annotations
 import logging
 import math
 import os
-import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
+from audio_intel.common.micro_batch import MicroBatcher
 from audio_intel.common.model_pool import ModelPool
 from audio_intel.config import Config
 from audio_intel.events.beats.classes import STRONG_CLASSES
@@ -146,28 +148,27 @@ class AudioEventDetector:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         self._pool = ModelPool(self._create_model)
+        self._batcher: MicroBatcher[np.ndarray, np.ndarray] = MicroBatcher(
+            self._run_batch, max_batch=max(1, cfg.aed_batch_windows), name="sound-events"
+        )
         self._labels: list[str] = list(STRONG_CLASSES)
-        self._loaded = 0
-        self._loaded_lock = threading.Lock()
 
     @property
     def labels(self) -> list[str]:
         return self._labels
 
     def ensure_ready(self) -> None:
-        """Pre-load one model copy per concurrent request."""
-        pool_size = self.cfg.max_concurrent_requests
-        log.info(
-            "Loading %d BEATs sound-event model cop%s (device=%s)",
-            pool_size,
-            "y" if pool_size == 1 else "ies",
-            self._device(),
-        )
-        self._pool.ensure_ready(pool_size)
+        """Pre-load the model (one copy, shared by every request)."""
+        log.info("Loading the BEATs sound-event model (device=%s)", self._device())
+        self._pool.ensure_ready(1)
 
     def release(self) -> None:
-        """Drop every model copy; the next use loads them again."""
+        """Drop the model; the next use loads it again."""
         self._pool.clear()
+
+    def batching(self) -> dict:
+        """Batches and windows run so far, for ``/health``."""
+        return self._batcher.snapshot()
 
     def _device(self) -> str:
         device = self.cfg.aed_device
@@ -184,18 +185,22 @@ class AudioEventDetector:
     def _create_model(self) -> object:
         from audio_intel.events.beats.network import load_strong_beats
 
-        with self._loaded_lock:
-            self._loaded += 1
-            index = self._loaded
         started = time.perf_counter()
         model = load_strong_beats(resolve_checkpoint(self.cfg), self._device())
         log.info(
-            "BEATs sound-event model %d loaded in %.1fs (%d classes)",
-            index,
+            "BEATs sound-event model loaded in %.1fs (%d classes)",
             time.perf_counter() - started,
             len(self._labels),
         )
         return model
+
+    def _run_batch(self, windows: list[np.ndarray]) -> list[np.ndarray]:
+        """One forward pass for windows of one or several requests (batcher thread)."""
+        model = self._pool.acquire()
+        try:
+            return list(self._infer_windows(model, windows))
+        finally:
+            self._pool.release(model)
 
     def _infer_windows(self, model: object, windows: list[np.ndarray]) -> np.ndarray:
         """``[windows, 250, classes]`` probabilities of padded 10 s windows."""
@@ -212,8 +217,13 @@ class AudioEventDetector:
         params: AedParams | None = None,
         debug_top_n: int = 0,
         duration_s: float | None = None,
+        gpu_guard: Callable[[], AbstractContextManager[Any]] | None = None,
     ) -> tuple[list[dict], list[dict]]:
-        """Sound events of a 16 kHz mono WAV (the request's prepared Whisper WAV)."""
+        """Sound events of a 16 kHz mono WAV (the request's prepared Whisper WAV).
+
+        ``gpu_guard`` is entered around the forward pass of a batch this request leads
+        (a GPU token); reading the audio and building events run outside it.
+        """
         from audio_intel.audio.decode import load_audio_window
 
         p = params or AedParams.from_config(self.cfg)
@@ -238,11 +248,7 @@ class AudioEventDetector:
                 )
                 for job in batch
             ]
-            model = self._pool.acquire()
-            try:
-                probs = self._infer_windows(model, [pad_window(s) for s in segments])
-            finally:
-                self._pool.release(model)
+            probs = self._batcher.submit([pad_window(s) for s in segments], guard=gpu_guard)
             for job, segment, window_probs in zip(batch, segments, probs):
                 job_events, job_peaks = self._window_events(
                     window_probs,

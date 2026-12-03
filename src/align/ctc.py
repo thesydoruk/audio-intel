@@ -1,26 +1,52 @@
-"""WhisperX CTC forced alignment for per-word timestamps.
+"""CTC forced alignment for per-word timestamps (WhisperX models, own alignment code).
 
 Whisper produces segment-level timestamps; this module refines them with a
-language-specific wav2vec2 model (via WhisperX). Alignment is best-effort:
-failed segments keep Whisper timings and are flagged with ``alignment_failed``.
+language-specific wav2vec2 model. The model and its vocabulary come from WhisperX
+(``whisperx.load_align_model``); the alignment itself runs in
+:mod:`audio_intel.align.forced`, which does what ``whisperx.align`` does without
+building a pandas table per segment. Alignment is best-effort: failed segments keep
+Whisper timings and are flagged with ``alignment_failed``.
+
+One copy of the model serves every request: a forward pass keeps no state, so
+concurrent requests call the same weights instead of each loading their own.
 
 Used by the HTTP ``Transcriber`` when ``align=true`` in the request.
 """
 
 from __future__ import annotations
 
+import logging
+import threading
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
-from audio_intel.common.model_pool import ModelPool
+from audio_intel.align.forced import (
+    LANGUAGES_WITHOUT_SPACES,
+    align_segment,
+    clean_characters,
+    join_sentences,
+)
 from audio_intel.config import AlignmentConfig
 from audio_intel.transcribe.segments import logprob_to_confidence
 from audio_intel.types import SpeechSegment, TranscriptResult, Word
 
+log = logging.getLogger("audio-intel")
+
+SAMPLE_RATE = 16000
+# wav2vec2's convolutional front end needs at least this many samples.
+_MIN_MODEL_SAMPLES = 400
+# Gap-filling methods :mod:`audio_intel.align.forced` implements; any other value of
+# ``WORD_ALIGN_INTERPOLATE_METHOD`` goes through ``whisperx.align`` as before.
+_OWN_INTERPOLATION = ("nearest", "linear")
+
+GpuGuard = Callable[[], AbstractContextManager[Any]]
+
 
 class CTCAligner:
-    """Forced alignment via WhisperX wav2vec2 CTC."""
+    """Forced alignment with a WhisperX wav2vec2 CTC model."""
 
     def __init__(
         self,
@@ -32,21 +58,55 @@ class CTCAligner:
         self.config = config
         self.device = config.device or device
         self.language = language
-        self._pool = ModelPool(self._create_model)
+        self._loaded: tuple[Any, Any] | None = None
+        self._splitter: Any | None = None
+        self._load_lock = threading.Lock()
 
     def ensure_ready(self, num_workers: int = 1) -> None:
-        """Pre-load ``num_workers`` WhisperX align models."""
+        """Load the align model. ``num_workers`` is accepted for callers that sized a pool."""
+        del num_workers
         try:
             import whisperx  # noqa: F401
         except ImportError as exc:
             raise ImportError(
                 "WhisperX is required for CTC alignment. Install with: pip install -e '.[align]'"
             ) from exc
-        self._pool.ensure_ready(num_workers)
+        self._model()
 
     def release(self) -> None:
-        """Drop every align model copy."""
-        self._pool.clear()
+        """Drop the align model."""
+        with self._load_lock:
+            self._loaded = None
+            self._splitter = None
+
+    def _model(self) -> tuple[Any, Any]:
+        loaded = self._loaded
+        if loaded is not None:
+            return loaded
+        with self._load_lock:
+            if self._loaded is None:
+                self._loaded = self._create_model()
+            return self._loaded
+
+    def _sentence_splitter(self) -> Any:
+        """The Punkt sentence splitter WhisperX uses for this language (English otherwise)."""
+        splitter = self._splitter
+        if splitter is not None:
+            return splitter
+        with self._load_lock:
+            if self._splitter is None:
+                import nltk
+                from nltk.data import load as nltk_load
+                from whisperx.utils import PUNKT_LANGUAGES
+
+                punkt = PUNKT_LANGUAGES.get(self.language, "english")
+                resource = f"tokenizers/punkt_tab/{punkt}.pickle"
+                try:
+                    self._splitter = nltk_load(resource)
+                except LookupError:
+                    nltk.download("punkt_tab", quiet=True)
+                    self._splitter = nltk_load(resource)
+            return self._splitter
 
     def align_transcript(
         self,
@@ -54,6 +114,7 @@ class CTCAligner:
         *,
         audio_path: str | None = None,
         audio: Any | None = None,
+        gpu_guard: GpuGuard | None = None,
     ) -> TranscriptResult:
         """Run CTC alignment and return a copy of ``transcript`` with word timings.
 
@@ -61,6 +122,8 @@ class CTCAligner:
         16 kHz workspace WAV should be used instead of the original upload path.
         ``audio`` is a 16 kHz mono float32 window; when set, the file is not loaded.
         Segment times must already be relative to that window.
+        ``gpu_guard`` is entered for the model's forward passes only, so the CPU part
+        of the alignment does not keep a GPU token from other requests.
         """
         try:
             import whisperx
@@ -72,36 +135,47 @@ class CTCAligner:
         if not transcript.segments:
             return transcript
 
-        align_model, metadata = self._pool.acquire()
-        try:
-            if audio is None:
-                source_audio = audio_path or transcript.source_audio
-                audio = whisperx.load_audio(source_audio)
-            wx_segments = [
-                {
-                    "start": seg.start,
-                    "end": seg.end,
-                    "text": seg.text,
-                    "avg_logprob": seg.avg_logprob,
-                }
-                for seg in transcript.segments
-            ]
+        guard = gpu_guard or nullcontext
+        align_model, metadata = self._model()
+        if audio is None:
+            source_audio = audio_path or transcript.source_audio
+            audio = whisperx.load_audio(source_audio)
+        wx_segments = [
+            {
+                "start": seg.start,
+                "end": seg.end,
+                "text": seg.text,
+                "avg_logprob": seg.avg_logprob,
+            }
+            for seg in transcript.segments
+        ]
 
-            aligned = whisperx.align(
-                wx_segments,
-                align_model,
-                metadata,
-                audio,
-                self.device,
-                interpolate_method=self.config.interpolate_method,
-                return_char_alignments=False,
-            )
-        finally:
-            self._pool.release((align_model, metadata))
+        if self.config.interpolate_method in _OWN_INTERPOLATION:
+            aligned_segments = self._align(wx_segments, align_model, metadata, audio, guard)
+        else:
+            # ``whisperx.align`` returns one entry per sentence: call it per segment
+            # so the sentences of each can be put back together.
+            aligned_segments = []
+            for segment in wx_segments:
+                with guard():
+                    sentences = whisperx.align(
+                        [segment],
+                        align_model,
+                        metadata,
+                        audio,
+                        self.device,
+                        interpolate_method=self.config.interpolate_method,
+                        return_char_alignments=False,
+                    )["segments"]
+                aligned_segments.append(
+                    join_sentences(
+                        segment["text"], sentences, start_s=segment["start"], end_s=segment["end"]
+                    )
+                )
 
         segments = self._map_aligned_segments(
             transcript.segments,
-            aligned["segments"],
+            aligned_segments,
         )
         marked = sum(1 for seg in segments if seg.alignment_failed)
         stats = transcript.stats
@@ -117,6 +191,95 @@ class CTCAligner:
             aligned_at=datetime.now(timezone.utc).isoformat(),
             stats=stats,
         )
+
+    def _align(
+        self,
+        wx_segments: list[dict],
+        model: Any,
+        metadata: dict,
+        audio: Any,
+        guard: GpuGuard,
+    ) -> list[dict]:
+        """One aligned entry per segment, with the word times ``whisperx.align`` gives.
+
+        Computed without pandas; the sentences WhisperX would return as entries of
+        their own are joined back into the segment they came from.
+        """
+        dictionary: dict[str, int] = metadata["dictionary"]
+        language: str = metadata["language"]
+        spaces = language not in LANGUAGES_WITHOUT_SPACES
+        alignable = [
+            index
+            for index, segment in enumerate(wx_segments)
+            if clean_characters(segment["text"], dictionary, spaces=spaces)[0]
+        ]
+        emissions = self._emissions(wx_segments, alignable, model, metadata["type"], audio, guard)
+
+        splitter = self._sentence_splitter()
+        aligned: list[dict] = []
+        for index, segment in enumerate(wx_segments):
+            start, end, text = segment["start"], segment["end"], segment["text"]
+            sentences = None
+            emission = emissions.get(index)
+            if emission is not None:
+                sentences = align_segment(
+                    emission,
+                    text,
+                    dictionary,
+                    list(splitter.span_tokenize(text)),
+                    start_s=start,
+                    end_s=end,
+                    language=language,
+                    interpolate_method=self.config.interpolate_method,
+                )
+            if sentences is None:
+                log.warning("Failed to align segment (%r); keeping Whisper's timing", text[:80])
+            aligned.append(join_sentences(text, sentences, start_s=start, end_s=end))
+        return aligned
+
+    def _emissions(
+        self,
+        wx_segments: list[dict],
+        indices: list[int],
+        model: Any,
+        model_type: str,
+        audio: Any,
+        guard: GpuGuard,
+    ) -> dict[int, Any]:
+        """``[frames, symbols]`` log-probabilities of each segment's own audio.
+
+        One forward pass per segment, as WhisperX does: the model normalises over the
+        whole input, so padding segments into one batch would change their scores.
+        """
+        import torch
+
+        waveform = audio if torch.is_tensor(audio) else torch.from_numpy(audio)
+        if waveform.dim() == 1:
+            waveform = waveform.unsqueeze(0)
+        max_duration_s = waveform.shape[1] / SAMPLE_RATE
+        out: dict[int, Any] = {}
+        with guard(), torch.inference_mode():
+            for index in indices:
+                segment = wx_segments[index]
+                if segment["start"] >= max_duration_s:
+                    continue
+                piece = waveform[
+                    :, int(segment["start"] * SAMPLE_RATE) : int(segment["end"] * SAMPLE_RATE)
+                ]
+                lengths = None
+                if piece.shape[-1] < _MIN_MODEL_SAMPLES:
+                    lengths = torch.as_tensor([piece.shape[-1]]).to(self.device)
+                    piece = torch.nn.functional.pad(
+                        piece, (0, _MIN_MODEL_SAMPLES - piece.shape[-1])
+                    )
+                if model_type == "torchaudio":
+                    scores, _ = model(piece.to(self.device), lengths=lengths)
+                elif model_type == "huggingface":
+                    scores = model(piece.to(self.device)).logits
+                else:
+                    raise NotImplementedError(f"Align model of type {model_type} not supported.")
+                out[index] = torch.log_softmax(scores, dim=-1)[0].cpu().numpy()
+        return out
 
     def _create_model(self) -> tuple[Any, Any]:
         import whisperx

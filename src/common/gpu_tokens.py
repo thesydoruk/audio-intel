@@ -10,6 +10,12 @@ The pool is priority-ordered: a waiter with a lower ``priority`` number goes
 first, ties in arrival order. An interactive request (priority 0) therefore
 overtakes a long batch job (priority 1) at its next stage boundary instead of
 waiting out the whole job. ``max_parallel=0`` disables the limit.
+
+Within one priority a short stage goes before a long one (``short=True``): the
+forward pass that aligns one segment or scores a batch of sound-event windows takes
+milliseconds, a Whisper decode most of a second. Queued in arrival order behind
+decodes, the short stages of requests that are nearly done would wait several
+decodes each while the requests keep their slots.
 """
 
 from __future__ import annotations
@@ -28,17 +34,21 @@ class GpuTokens:
         self._cond = threading.Condition()
         self._in_use = 0
         self._seq = 0
-        self._waiting: list[tuple[int, int]] = []
+        self._waiting: list[tuple[int, int, int]] = []
 
     @contextmanager
-    def hold(self, priority: int = 0) -> Iterator[None]:
-        """Run the block holding one token; lower ``priority`` is served first."""
+    def hold(self, priority: int = 0, *, short: bool = False) -> Iterator[None]:
+        """Run the block holding one token; lower ``priority`` is served first.
+
+        ``short`` marks a stage of milliseconds: it is served before the long stages
+        of its priority (never before a lower priority number).
+        """
         if self.max_parallel == 0:
             yield
             return
         with self._cond:
             self._seq += 1
-            ticket = (priority, self._seq)
+            ticket = (priority, 0 if short else 1, self._seq)
             heapq.heappush(self._waiting, ticket)
             while self._in_use >= self.max_parallel or self._waiting[0] != ticket:
                 self._cond.wait()

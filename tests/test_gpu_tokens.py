@@ -84,6 +84,40 @@ class GpuTokensTests(unittest.TestCase):
             t.join(5)
         self.assertEqual(order, ["interactive", "batch"])
 
+    def test_a_short_stage_goes_before_long_ones_of_its_priority(self) -> None:
+        tokens = GpuTokens(1)
+        order: list[str] = []
+        holder_in = threading.Event()
+        holder_release = threading.Event()
+
+        def holder() -> None:
+            with tokens.hold():
+                holder_in.set()
+                holder_release.wait(5)
+
+        def waiter(name: str, priority: int, short: bool) -> None:
+            with tokens.hold(priority, short=short):
+                order.append(name)
+
+        threads = [threading.Thread(target=holder)]
+        threads[0].start()
+        self.assertTrue(holder_in.wait(5))
+        # Arrival order: a decode, a batch-lane short stage, an interactive short stage.
+        for count, args in enumerate(
+            [("decode", 0, False), ("batch short", 1, True), ("short", 0, True)], start=1
+        ):
+            thread = threading.Thread(target=waiter, args=args)
+            threads.append(thread)
+            thread.start()
+            for _ in range(250):
+                if tokens.snapshot()["waiting"] == count:
+                    break
+                threading.Event().wait(0.02)
+        holder_release.set()
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual(order, ["short", "decode", "batch short"])
+
 
 if __name__ == "__main__":
     unittest.main()

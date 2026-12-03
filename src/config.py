@@ -5,9 +5,12 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from audio_intel.blas_threads import limit_blas_threads
 from audio_intel.env_file import load_env_file
 
 load_env_file()
+# Before NumPy loads: its BLAS sizes the thread pool once, from the environment.
+limit_blas_threads()
 
 
 def _str(name: str, default: str) -> str:
@@ -70,6 +73,8 @@ class Config:
     beam_size: int
     cpu_threads: int
     whisper_parallel_workers: int
+    # Windows of concurrent requests decoded in one call (1 = one at a time).
+    whisper_batch_windows: int
     max_concurrent_requests: int
     max_queued_requests: int
     download_root: str
@@ -185,7 +190,8 @@ def load_config() -> Config:
         beam_size=_int("ASR_BEAM_SIZE", 5),
         cpu_threads=_int("ASR_CPU_THREADS", 2),
         whisper_parallel_workers=max(1, min(_int("ASR_PARALLEL_WORKERS", 1), 8)),
-        max_concurrent_requests=max(1, min(_int("MAX_CONCURRENT_REQUESTS", 2), 8)),
+        whisper_batch_windows=max(1, min(_int("ASR_BATCH_WINDOWS", 8), 32)),
+        max_concurrent_requests=max(1, min(_int("MAX_CONCURRENT_REQUESTS", 2), 64)),
         max_queued_requests=max(0, _int("MAX_QUEUED_REQUESTS", 8)),
         download_root=download_root,
         forced_language=forced,

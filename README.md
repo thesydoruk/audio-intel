@@ -83,7 +83,7 @@ docker run -d --name audio-intel --gpus all --restart unless-stopped \
   -v audio-intel-jobs:/var/lib/jobs \
   -e HF_HOME=/var/lib/whisper -e TORCH_HOME=/var/lib/whisper/torch \
   -e JOBS_DIR=/var/lib/jobs \
-  ghcr.io/thesydoruk/audio-intel:3.0.0
+  ghcr.io/thesydoruk/audio-intel:3.1.0
 ```
 
 The named volumes keep downloaded models (Whisper, pyannote, BEATs, BS-RoFormer) and separation
@@ -95,7 +95,7 @@ curl http://localhost:8080/health
 ```
 
 ```json
-{"status": "ok", "version": "3.0.0", "model": "large-v3", "diarization_enabled": false,
+{"status": "ok", "version": "3.1.0", "model": "large-v3", "diarization_enabled": false,
  "speaker_embedding_model": null, "alignment_enabled": false}
 ```
 
@@ -225,7 +225,7 @@ delete the downloaded models:
 
 ```bash
 docker rm -f audio-intel
-docker rmi ghcr.io/thesydoruk/audio-intel:3.0.0
+docker rmi ghcr.io/thesydoruk/audio-intel:3.1.0
 docker volume rm audio-intel-models audio-intel-jobs   # models and jobs (optional)
 ```
 
@@ -283,7 +283,7 @@ over `.env`. Every variable is documented with its values and effect in
 | `ASR_LANGUAGE`             | `auto`      | Force one language (`uk`, `en`, …) instead of detecting per chunk                                                |
 | `ASR_HALLUCINATION_FILTER` | `1`         | Drop decoded text that no VAD speech backs (music, padding); see `.env.example`                                  |
 | `ASR_DEVICE`               | `cuda`      | `cpu` to run without a GPU (pair with `ASR_COMPUTE_TYPE=int8`)                                                   |
-| `MAX_CONCURRENT_REQUESTS`  | `2`         | Requests processed at once; the rest wait in line                                                                |
+| `MAX_CONCURRENT_REQUESTS`  | `2`         | Requests processed at once (1–64); the rest wait in line. See [Many short files](#many-short-files)              |
 | `GPU_PARALLEL`             | `2`         | Model stages allowed on the GPU at once (0 = unlimited); batch waits behind interactive                          |
 | `UNLOAD_IDLE_MODELS`       | `0`         | Unload diarization / embeddings / sound events / alignment / separation after `MODEL_IDLE_TTL_S` idle            |
 | `SEPARATE_ENABLED`         | `1`         | Accept separation jobs (`separate=true`); `BATCH_CONCURRENT_JOBS`, `BATCH_QUEUE_MAX`, `JOBS_DIR`                 |
@@ -291,15 +291,60 @@ over `.env`. Every variable is documented with its values and effect in
 | `JOBS_RESULT_TTL_H`        | `24`        | Hours a finished job's tracks and result are kept                                                                |
 | `MAX_QUEUED_REQUESTS`      | `8`         | Requests allowed to wait; beyond that the server answers `503`                                                   |
 | `ASR_PARALLEL_WORKERS`     | `1`         | Whisper decode workers per request: faster on long files, a little more VRAM                                     |
+| `ASR_BATCH_WINDOWS`        | `8`         | Whisper windows of concurrent requests decoded in one call (1 = each on its own)                                 |
 | `SPEAKERS_ENABLED`         | `0`         | Load diarization (needs `HF_TOKEN`, see above)                                                                   |
 | `SOUND_EVENTS_ENABLED`     | `1`         | Allow sound events (BEATs loads on the first `sound_events=true` request)                                        |
 | `WORD_ALIGN_ENABLED`       | `0`         | Load WhisperX CTC alignment models                                                                               |
 | `AUDIO_INTEL_PORT`         | `8080`      | HTTP port                                                                                                        |
 
-Whisper loads its weights once and runs `MAX_CONCURRENT_REQUESTS × ASR_PARALLEL_WORKERS`
-CTranslate2 decode workers on them, so more workers cost only decode workspace, not another
-~0.9 GB copy of the model. `SPEAKERS_PARALLEL_WORKERS` / `SPEAKERS_EMBED_WORKERS` still
-multiply by `MAX_CONCURRENT_REQUESTS` as separate diarization model copies.
+Whisper, the alignment model and the sound-event model are each loaded once and shared by
+all requests, so more requests at once cost working memory, not more copies of the weights.
+Whisper runs `MAX_CONCURRENT_REQUESTS × ASR_PARALLEL_WORKERS` CTranslate2 decode workers on
+its one copy, but never more than `GPU_PARALLEL` (a decode holds a GPU token) and never more
+than 8. `SPEAKERS_PARALLEL_WORKERS` / `SPEAKERS_EMBED_WORKERS` still multiply by
+`MAX_CONCURRENT_REQUESTS` as separate diarization model copies.
+
+### Many short files
+
+A two-second clip costs almost as much as a ten-second one: Whisper encodes a full 30 s
+window either way, and every stage has a fixed price per request. Throughput on short files
+comes from running many requests at once, and the service is built to make that cheap:
+
+- A plain audio file (WAV, FLAC, MP3 or Ogg with a single audio stream) is decoded inside
+  the process, without starting `ffprobe` and `ffmpeg`; the samples are the same.
+- Whisper windows of requests that arrive together are decoded in one call
+  (`ASR_BATCH_WINDOWS`), and so are their sound-event windows
+  (`SOUND_EVENTS_BATCH_WINDOWS`). Nothing waits on a timer: a lone request runs at once, and
+  batches form only from what queued while the previous call was on the GPU. Whisper windows
+  are shared for requests with `align=true`; without it Whisper makes the word timestamps
+  itself and keeps each window's encoder pass to itself.
+- A request holds a GPU token only while a model is running for it, so the CPU work of one
+  request (decoding, VAD, word grouping) overlaps the GPU work of another. The short model
+  calls (alignment, sound events) go ahead of Whisper decodes waiting for a token.
+- NumPy's BLAS runs on one thread when the models are on a GPU (`BLAS_THREADS`). At its
+  default it keeps a thread per core spinning after every small matrix product, which on a
+  32-core host cost a fifth of the throughput once requests overlapped.
+
+Send one file per request, many requests in parallel, and raise the two limits together:
+`MAX_CONCURRENT_REQUESTS` to the number of files you send at once, `GPU_PARALLEL` to how many
+model calls the card should run side by side. `MAX_QUEUED_REQUESTS` bounds how many more may
+wait.
+
+Measured on one RTX 5090 with `large-v3` (float16) on voice takes of 0.5–10 s, each request
+with `language=en align=true sound_events=true`:
+
+| `MAX_CONCURRENT_REQUESTS` / `GPU_PARALLEL` | Requests in flight | Files per second | VRAM in use |
+| ------------------------------------------ | ------------------ | ---------------- | ----------- |
+| 2 / 2 (defaults)                           | 1                  | 6                | 7 GB        |
+| 2 / 2 (defaults)                           | 8                  | 9                | 7 GB        |
+| 16 / 4                                     | 16                 | 13               | 8.5 GB      |
+| 32 / 4                                     | 32                 | 13               | 9.5 GB      |
+
+Past `GPU_PARALLEL=4` the card is busy and more requests in flight only wait longer. The
+recognised text does not depend on the load: over 2,905 takes the word error rate was the
+same with shared Whisper calls, without them (`ASR_BATCH_WINDOWS=1`) and with two requests at
+a time. As between any two runs, about one file in a hundred (a laugh or a grunt for the most
+part) comes out with a different word where two readings score almost the same.
 
 Variable groups:
 
@@ -309,6 +354,7 @@ Variable groups:
 | `LOG_LEVEL`                                                                  | Log level                                                |
 | `MAX_*_REQUESTS`                                                             | Parallel HTTP requests and queue length                  |
 | `ASR_*`                                                                      | Model, device, decode, parallel workers                  |
+| `BLAS_THREADS`                                                               | Threads of NumPy's BLAS (`auto`: 1 on a GPU)             |
 | `MODEL_CACHE_DIR`                                                            | Model cache (HF + faster-whisper)                        |
 | `HF_TOKEN`                                                                   | Hugging Face token for pyannote                          |
 | `VAD_*`                                                                      | Silero VAD and chunk splitting                           |
@@ -336,6 +382,9 @@ outside scheduler:
 
 - `requests`: `in_flight`, `queued`, `max`, `queue_max`.
 - `gpu_tokens`: `in_use`, `waiting`, `max` (`GPU_PARALLEL`).
+- `batching`: for `whisper` and `sound_events`, the model calls shared by concurrent requests
+  so far: `batches` (calls), `items` (windows in them), `queued`. `items / batches` is the
+  mean batch size.
 - `batch` (when `SEPARATE_ENABLED=1`): `running`, `queued`, `max`, `queue_max` of the job lane
   and `jobs` counts by status.
 - `models.groups`: per group (`asr`, `diarization`, `speaker_embedding`, `sound_events`,
@@ -349,16 +398,16 @@ outside scheduler:
 
 OpenAI-compatible multipart endpoint. **One file per request.**
 
-| Field                           | Default        | Description                          |
-| ------------------------------- | -------------- | ------------------------------------ |
-| `file`                          | —              | Audio/video file (required)          |
-| `language`                      | auto           | Force language (`uk`, `en`, …)       |
-| `response_format`               | `verbose_json` | `verbose_json` or `text`             |
-| `align`                         | `false`        | WhisperX CTC alignment               |
-| `diarize`                       | `false`        | Speaker diarization                  |
-| `sound_events`                  | `false`        | Sound events (BEATs)                 |
-| `aed_min_score`, `aed_smooth_s`, … | server default | Per-request AED tuning            |
-| `aed_debug_top_n`               | `0`            | Top-N AudioSet peaks for diagnostics |
+| Field                              | Default        | Description                          |
+| ---------------------------------- | -------------- | ------------------------------------ |
+| `file`                             | —              | Audio/video file (required)          |
+| `language`                         | auto           | Force language (`uk`, `en`, …)       |
+| `response_format`                  | `verbose_json` | `verbose_json` or `text`             |
+| `align`                            | `false`        | WhisperX CTC alignment               |
+| `diarize`                          | `false`        | Speaker diarization                  |
+| `sound_events`                     | `false`        | Sound events (BEATs)                 |
+| `aed_min_score`, `aed_smooth_s`, … | server default | Per-request AED tuning               |
+| `aed_debug_top_n`                  | `0`            | Top-N AudioSet peaks for diagnostics |
 
 A post-ASR stage runs only when it is enabled on the server (`*_ENABLED=1`) **and** requested
 (`=true`). Asking for a stage the server has disabled is not an error; it is skipped.
@@ -505,13 +554,18 @@ upload (1 file) → MediaWorkspace → VAD → Whisper (parallel chunks)
 
 1. **Decode once.** The upload is converted into a temporary `MediaWorkspace`: one 16 kHz mono
    WAV that every later stage, sound events included, reads windows from instead of
-   re-decoding. The directory is deleted when the request finishes.
+   re-decoding. A WAV, FLAC, MP3 or Ogg file that is a single audio stream is decoded in the
+   process with the FFmpeg libraries; video, MP4 / M4A, several streams, or anything those
+   fail on goes through the `ffmpeg` program. The directory is deleted when the request finishes.
 1. **Find speech.** Silero VAD streams through the 16 kHz WAV in blocks (`VAD_STREAM_BLOCK_S`)
    without loading the whole file, and cuts speech into chunks of at most `VAD_MAX_CHUNK_S`.
 1. **Transcribe.** Whisper transcribes the chunks in parallel (`ASR_PARALLEL_WORKERS`),
-   detecting the language per chunk, so mixed-language recordings come out right.
+   detecting the language per chunk, so mixed-language recordings come out right. Windows of
+   requests that are waiting at the same moment share one decode call (`ASR_BATCH_WINDOWS`).
 1. **Post-ASR stages**, as requested:
-   - **Alignment** refines word timestamps with a WhisperX CTC model for the language.
+   - **Alignment** refines word timestamps with a WhisperX CTC model for the language. Each
+     segment keeps its text and gets the words of all its sentences; its start and end become
+     those of its first and last word.
    - **Diarization** runs pyannote on in-memory windows of the 16 kHz WAV. Files longer than
      `SPEAKERS_CHUNK_S` (default 600 s) are diarized in overlapping chunks in parallel
      (`SPEAKERS_PARALLEL_WORKERS`). Speakers are
@@ -523,7 +577,7 @@ upload (1 file) → MediaWorkspace → VAD → Whisper (parallel chunks)
      padded to 10 s. Framewise probabilities are smoothed over `SOUND_EVENTS_SMOOTH_S` and
      thresholded into events. Diarization and sound events run side by side.
 
-Whisper, VAD (one copy per concurrent request), and the alignment models for
+Whisper, VAD (one copy per concurrent request, a few MB each), and the alignment models for
 `WORD_ALIGN_PRELOAD` languages load at startup.
 BEATs, pyannote, and alignment models for other languages load on the first request that
 needs them, which keeps startup VRAM low on shared GPUs.

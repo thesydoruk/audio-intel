@@ -19,7 +19,7 @@ There is no standalone command-line entry point.
 # the service, with the job lane on (SEPARATE_ENABLED=1 is the default) and HF_TOKEN for pyannote
 docker run --rm --gpus all -p 8080:8080 -e HF_TOKEN=hf_xxx \
   -v audio-intel-models:/var/lib/whisper -v audio-intel-jobs:/var/lib/jobs \
-  ghcr.io/thesydoruk/audio-intel:3.0.0
+  ghcr.io/thesydoruk/audio-intel:3.1.0
 
 curl -F "file=@recording.mp4" -F separate=true http://localhost:8080/v1/audio/transcriptions
 #   → 202 {"id": "<id>", "status": "queued", "url": "/v1/jobs/<id>"}

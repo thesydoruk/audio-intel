@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import sys
 import unittest
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
+
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -169,6 +172,71 @@ class AlignmentBridgeTest(unittest.TestCase):
         merged, failed_count = merge_aligned_speech_segments(speech, aligned)
         self.assertEqual(failed_count, 1)
         self.assertTrue(merged[0]["alignment_failed"])
+
+
+class SentencesStayInTheirSegmentTest(unittest.TestCase):
+    """A segment with several sentences comes back as one segment with all its words."""
+
+    DICTIONARY = {"<pad>": 0, "|": 1, "a": 2, "b": 3, "h": 4, "i": 5}
+
+    class _Splitter:
+        @staticmethod
+        def span_tokenize(text: str) -> list[tuple[int, int]]:
+            spans, start = [], 0
+            for index, char in enumerate(text):
+                if char == ".":
+                    spans.append((start, index + 1))
+                    start = index + 2
+            return spans
+
+    @staticmethod
+    def _emission(symbols: list[int]) -> np.ndarray:
+        probs = np.full((len(symbols), 6), 0.02, dtype=np.float32)
+        for frame, symbol in enumerate(symbols):
+            probs[frame, symbol] = 0.9
+        return np.log(probs)
+
+    def test_two_sentences_then_another_segment(self) -> None:
+        aligner = CTCAligner(AlignmentConfig(), language="en", device="cpu")
+        wx_segments = [
+            {"start": 0.0, "end": 0.2, "text": "Hi. Ab."},
+            {"start": 0.2, "end": 0.3, "text": "Ba."},
+        ]
+        emissions = {
+            # frames:        h  i  -  |  a  -  b  -  -  -
+            0: self._emission([4, 5, 0, 1, 2, 0, 3, 0, 0, 0]),
+            # frames:        b  -  a  -  -
+            1: self._emission([3, 0, 2, 0, 0]),
+        }
+        metadata = {"dictionary": self.DICTIONARY, "language": "en", "type": "torchaudio"}
+        with (
+            mock.patch.object(aligner, "_emissions", return_value=emissions),
+            mock.patch.object(aligner, "_sentence_splitter", return_value=self._Splitter()),
+        ):
+            aligned = aligner._align(wx_segments, object(), metadata, None, nullcontext)
+
+        self.assertEqual([seg["text"] for seg in aligned], ["Hi. Ab.", "Ba."])
+        self.assertEqual([w["word"] for w in aligned[0]["words"]], ["Hi.", "Ab."])
+        self.assertEqual([w["word"] for w in aligned[1]["words"]], ["Ba."])
+
+        original = [
+            SpeechSegment(
+                id=index,
+                start=seg["start"],
+                end=seg["end"],
+                text=seg["text"],
+                avg_logprob=-0.2,
+                no_speech_prob=0.0,
+                compression_ratio=1.0,
+            )
+            for index, seg in enumerate(wx_segments)
+        ]
+        mapped = aligner._map_aligned_segments(original, aligned)
+        self.assertEqual([seg.text for seg in mapped], ["Hi. Ab.", "Ba."])
+        # The first segment ends with its last sentence, not its first.
+        self.assertEqual(mapped[0].end, mapped[0].words[-1].end)
+        self.assertGreater(mapped[0].end, 0.1)
+        self.assertGreaterEqual(mapped[1].start, 0.2)
 
 
 class MapAlignedSegmentsTest(unittest.TestCase):

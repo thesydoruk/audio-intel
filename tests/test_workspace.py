@@ -16,14 +16,34 @@ from audio_intel.audio.workspace import (  # noqa: E402
     convert_to_wavs,
 )
 
+_IN_PROCESS = "audio_intel.audio.workspace.decode_to_wav_in_process"
+
 
 class MediaWorkspacePrepareTest(unittest.TestCase):
+    def test_plain_audio_is_decoded_without_starting_ffmpeg(self) -> None:
+        with (
+            mock.patch(_IN_PROCESS, return_value=True) as in_process,
+            mock.patch("audio_intel.audio.workspace.probe_media_duration") as probe,
+            mock.patch("audio_intel.audio.workspace.convert_to_wavs") as convert,
+            mock.patch("audio_intel.audio.workspace.wav_duration_s", return_value=2.5),
+            mock.patch("audio_intel.audio.workspace.tempfile.mkdtemp", return_value="/tmp/ws"),
+            mock.patch.object(Path, "exists", return_value=True),
+        ):
+            workspace = MediaWorkspace.prepare("take.flac")
+
+        in_process.assert_called_once()
+        self.assertEqual(in_process.call_args.kwargs["sample_rate"], 16000)
+        probe.assert_not_called()
+        convert.assert_not_called()
+        self.assertEqual(workspace.duration_s, 2.5)
+
     def test_prepare_decodes_one_16k_wav(self) -> None:
         with (
             mock.patch("audio_intel.audio.workspace.probe_media_duration", return_value=10.0),
             mock.patch("audio_intel.audio.workspace.convert_to_wavs") as convert,
             mock.patch("audio_intel.audio.workspace.wav_duration_s", return_value=9.98),
             mock.patch("audio_intel.audio.workspace.tempfile.mkdtemp", return_value="/tmp/ws"),
+            mock.patch(_IN_PROCESS, return_value=False),
             mock.patch.object(Path, "exists", return_value=True),
         ):
             workspace = MediaWorkspace.prepare("clip.mp3")
@@ -44,6 +64,7 @@ class MediaWorkspacePrepareTest(unittest.TestCase):
             mock.patch("audio_intel.audio.workspace.convert_to_wavs") as convert,
             mock.patch("audio_intel.audio.workspace.wav_duration_s", return_value=3.0),
             mock.patch("audio_intel.audio.workspace.tempfile.mkdtemp", return_value="/tmp/ws"),
+            mock.patch(_IN_PROCESS, return_value=False),
             mock.patch.object(Path, "exists", return_value=True),
         ):
             workspace = MediaWorkspace.prepare("stream.ts")
@@ -59,6 +80,7 @@ class MediaWorkspacePrepareTest(unittest.TestCase):
                 side_effect=RuntimeError("ffmpeg failed"),
             ),
             mock.patch("audio_intel.audio.workspace.tempfile.mkdtemp", return_value="/tmp/ws"),
+            mock.patch(_IN_PROCESS, return_value=False),
             mock.patch("audio_intel.audio.workspace.shutil.rmtree") as rmtree,
             mock.patch.object(Path, "exists", return_value=True),
         ):

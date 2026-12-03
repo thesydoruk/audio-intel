@@ -98,10 +98,10 @@ class Transcriber:
             unload_idle=cfg.unload_idle_models, idle_ttl_s=cfg.model_idle_ttl_s
         )
         per_request_workers = cfg.whisper_parallel_workers
-        whisper_pool_size = per_request_workers * concurrent
+        whisper_pool_size = decode_worker_count(cfg)
         log.info(
             "Loading Whisper %s with %d decode worker(s) sharing one copy of the weights "
-            "(device=%s, compute=%s, %d concurrent request(s), %d worker(s) per request)",
+            "(device=%s, compute=%s, %d concurrent request(s), %d chunk(s) at once per request)",
             cfg.model,
             whisper_pool_size,
             cfg.device,
@@ -227,8 +227,16 @@ class Transcriber:
                 "queue_max": self.cfg.max_queued_requests,
             },
             "gpu_tokens": self._tokens.snapshot(),
+            "batching": self._batching_snapshot(),
             "models": self._residency.snapshot(),
         }
+
+    def _batching_snapshot(self) -> dict:
+        """Model calls shared by concurrent requests: ``items / batches`` is the mean size."""
+        batching = {"whisper": self._engine.batching()}
+        if self.aed is not None:
+            batching["sound_events"] = self.aed.batching()
+        return batching
 
     # ---- batch lane entry points ---------------------------------------------------
 
@@ -589,14 +597,17 @@ class Transcriber:
         if clip.size == 0:
             return None
 
+        # The engine takes a token around each call into the model; windows of other
+        # requests may share that call, so this thread holds none while it waits.
+        priority = self._priority()
         try:
-            with self._tokens.hold(self._priority()):
-                transcription = self._engine.transcribe_array(
-                    clip,
-                    language=language,
-                    time_offset=chunk.start,
-                    word_timestamps=word_timestamps,
-                )
+            transcription = self._engine.transcribe_array(
+                clip,
+                language=language,
+                time_offset=chunk.start,
+                word_timestamps=word_timestamps,
+                gpu_guard=lambda: self._tokens.hold(priority),
+            )
         finally:
             del clip
 
@@ -623,20 +634,18 @@ class Transcriber:
     def _preload_alignment_models(self) -> None:
         from audio_intel.align import CTCAligner
 
-        pool_size = max(self.cfg.max_concurrent_requests, self.cfg.whisper_parallel_workers)
         for language in alignment_preload_languages(self.cfg):
             log.info(
-                "Loading WhisperX align model for language=%s (device=%s, workers=%d)",
+                "Loading WhisperX align model for language=%s (device=%s)",
                 language,
                 self.cfg.alignment_device or self.cfg.device,
-                pool_size,
             )
             aligner = CTCAligner(
                 build_alignment_config(self.cfg),
                 language=language,
                 device=self.cfg.device,
             )
-            aligner.ensure_ready(pool_size)  # type: ignore[union-attr]
+            aligner.ensure_ready()  # type: ignore[union-attr]
             self._aligners[language] = aligner
 
     def _ensure_aligner(self, language: str) -> object:
@@ -658,9 +667,7 @@ class Transcriber:
                 language=language,
                 device=self.cfg.device,
             )
-            aligner.ensure_ready(  # type: ignore[union-attr]
-                max(self.cfg.max_concurrent_requests, self.cfg.whisper_parallel_workers)
-            )
+            aligner.ensure_ready()  # type: ignore[union-attr]
             self._aligners[language] = aligner
             return aligner
 
@@ -837,12 +844,15 @@ class Transcriber:
             language_override=None,
             language=language,
         )
-        with self._tokens.hold(self._priority()):
-            aligned = aligner.align_transcript(  # type: ignore[union-attr]
-                transcript,
-                audio_path=audio_path,
-                audio=audio,
-            )
+        # The token covers the model's forward passes only: the CPU part of the
+        # alignment must not keep another request's GPU stage waiting.
+        priority = self._priority()
+        aligned = aligner.align_transcript(  # type: ignore[union-attr]
+            transcript,
+            audio_path=audio_path,
+            audio=audio,
+            gpu_guard=lambda: self._tokens.hold(priority, short=True),
+        )
         merged, failed_count = merge_aligned_speech_segments(local, aligned)
         if time_offset:
             merged = shift_speech_segments(merged, time_offset)
@@ -1023,13 +1033,16 @@ class Transcriber:
             duration_s = media.duration_s
             log.info("Sound detection starting: %.1fs", duration_s)
             params = AedParams.from_config(self.cfg).with_overrides(aed_overrides)
-            with self._tokens.hold(self._priority()):
-                events, debug = self.aed.detect_file(  # type: ignore[union-attr]
-                    media.whisper_path,
-                    params=params,
-                    debug_top_n=aed_debug_top_n,
-                    duration_s=duration_s,
-                )
+            # The batch worker takes the token around a forward pass; this thread
+            # holds none while it reads audio, waits for its batch or builds events.
+            priority = self._priority()
+            events, debug = self.aed.detect_file(  # type: ignore[union-attr]
+                media.whisper_path,
+                params=params,
+                debug_top_n=aed_debug_top_n,
+                duration_s=duration_s,
+                gpu_guard=lambda: self._tokens.hold(priority, short=True),
+            )
             log.info(
                 "Sound detection finished in %.1fs: %d events",
                 time.perf_counter() - started,
@@ -1042,6 +1055,24 @@ class Transcriber:
                 time.perf_counter() - started,
             )
             return [], []
+
+
+# Past this many decodes at once one card gains nothing (measured on an RTX 5090 with
+# large-v3: 15.0 takes/s with 8 workers against 14.2 with 4), and each worker keeps
+# decode buffers of its own in VRAM.
+MAX_DECODE_WORKERS = 8
+
+
+def decode_worker_count(cfg: Config) -> int:
+    """Whisper decodes that can run at once: the CTranslate2 workers to load.
+
+    Every decode holds a GPU token, so workers beyond ``GPU_PARALLEL`` would never run
+    together; beyond :data:`MAX_DECODE_WORKERS` they would not help either.
+    """
+    wanted = cfg.whisper_parallel_workers * cfg.max_concurrent_requests
+    if cfg.gpu_parallel > 0:
+        wanted = min(wanted, cfg.gpu_parallel)
+    return max(1, min(wanted, MAX_DECODE_WORKERS))
 
 
 def _empty_alignment_meta(*, requested: bool = True) -> dict:

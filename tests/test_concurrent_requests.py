@@ -13,7 +13,12 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from audio_intel.config import load_config
-from audio_intel.transcribe.service import ServiceBusyError, Transcriber  # noqa: E402
+from audio_intel.transcribe.service import (  # noqa: E402
+    MAX_DECODE_WORKERS,
+    ServiceBusyError,
+    Transcriber,
+    decode_worker_count,
+)
 
 
 class ConcurrentRequestsTest(unittest.TestCase):
@@ -22,6 +27,7 @@ class ConcurrentRequestsTest(unittest.TestCase):
             load_config(),
             whisper_parallel_workers=2,
             max_concurrent_requests=3,
+            gpu_parallel=0,
             aed_enabled=False,
         )
 
@@ -35,6 +41,30 @@ class ConcurrentRequestsTest(unittest.TestCase):
 
         engine_cls.return_value.ensure_workers.assert_called_once_with(6)
         vad.ensure_ready.assert_called_once()
+
+    def test_decode_workers_follow_gpu_tokens(self) -> None:
+        base = replace(load_config(), whisper_parallel_workers=1, max_concurrent_requests=16)
+        # A decode holds a GPU token, so workers beyond the tokens would never run together.
+        self.assertEqual(decode_worker_count(replace(base, gpu_parallel=2)), 2)
+        self.assertEqual(decode_worker_count(replace(base, gpu_parallel=6)), 6)
+        # Without a token limit the card's own limit applies.
+        self.assertEqual(decode_worker_count(replace(base, gpu_parallel=0)), MAX_DECODE_WORKERS)
+        self.assertEqual(
+            decode_worker_count(replace(base, max_concurrent_requests=1, gpu_parallel=4)), 1
+        )
+
+    def test_health_reports_shared_model_calls(self) -> None:
+        cfg = replace(load_config(), aed_enabled=False)
+        counts = {"batches": 3, "items": 7, "queued": 0}
+
+        with (
+            mock.patch("audio_intel.transcribe.service.WhisperEngine") as engine_cls,
+            mock.patch("audio_intel.transcribe.service.VadPipeline"),
+        ):
+            engine_cls.return_value.batching.return_value = counts
+            transcriber = Transcriber(cfg)
+
+        self.assertEqual(transcriber.snapshot()["batching"], {"whisper": counts})
 
     def test_semaphore_limits_active_runs(self) -> None:
         cfg = replace(load_config(), max_concurrent_requests=2, aed_enabled=False)
