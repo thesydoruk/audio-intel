@@ -319,8 +319,7 @@ comes from running many requests at once, and the service is built to make that 
   are shared for requests with `align=true`; without it Whisper makes the word timestamps
   itself and keeps each window's encoder pass to itself.
 - A request holds a GPU token only while a model is running for it, so the CPU work of one
-  request (decoding, VAD, word grouping) overlaps the GPU work of another. The short model
-  calls (alignment, sound events) go ahead of Whisper decodes waiting for a token.
+  request (decoding, VAD, word grouping) overlaps the GPU work of another.
 - NumPy's BLAS runs on one thread when the models are on a GPU (`BLAS_THREADS`). At its
   default it keeps a thread per core spinning after every small matrix product, which on a
   32-core host cost a fifth of the throughput once requests overlapped.

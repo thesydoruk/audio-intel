@@ -851,7 +851,7 @@ class Transcriber:
             transcript,
             audio_path=audio_path,
             audio=audio,
-            gpu_guard=lambda: self._tokens.hold(priority, short=True),
+            gpu_guard=lambda: self._tokens.hold(priority),
         )
         merged, failed_count = merge_aligned_speech_segments(local, aligned)
         if time_offset:
@@ -1041,7 +1041,7 @@ class Transcriber:
                 params=params,
                 debug_top_n=aed_debug_top_n,
                 duration_s=duration_s,
-                gpu_guard=lambda: self._tokens.hold(priority, short=True),
+                gpu_guard=lambda: self._tokens.hold(priority),
             )
             log.info(
                 "Sound detection finished in %.1fs: %d events",
