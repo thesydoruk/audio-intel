@@ -62,7 +62,6 @@ class RequestFeatureFlagsTest(unittest.TestCase):
                 apply_diarization.assert_not_called()
                 detect_sounds.assert_not_called()
                 prepare.assert_called_once()
-                self.assertFalse(prepare.call_args.kwargs["need_aed"])
 
     def test_run_parallelizes_diarization_and_sound_events(self) -> None:
         cfg = load_config()

@@ -1,5 +1,5 @@
 # audio-intel: per-VAD-chunk transcription (faster-whisper) + non-speech sound
-# detection (PANNs/AudioSet) on a single timeline.
+# detection (BEATs/AudioSet strong) on a single timeline.
 # CUDA 12.8 + cuDNN 9 runtime: the first CUDA with Blackwell (sm_120, RTX 50xx)
 # kernels, and what the torch cu128 wheels and CTranslate2 >= 4.6.3 are built for.
 # Older cards (Ampere, Ada) run on the same image.
@@ -56,8 +56,8 @@ WORKDIR /app
 # can run: demucs, diffq (a C extension with no wheel for this Python, and the
 # image has no compiler), onnx2torch with torchvision, onnx. The RoFormer path
 # imports none of them, so it too is installed without dependencies, followed by
-# the packages that path does import (checked against 0.48.0; librosa, einops,
-# soundfile, tqdm, pyyaml and requests are already present).
+# the packages that path does import (checked against 0.48.0; einops, soundfile, tqdm,
+# pyyaml and requests are already present).
 #
 # SLIM=1 removes triton, which only torch.compile loads (~0.5 GB on disk). NCCL
 # looks removable too but libtorch_cuda.so links it directly: torch does not
@@ -84,6 +84,7 @@ RUN python3 -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir -c constraints.txt \
         "beartype>=0.18.5,<0.19.0" "rotary-embedding-torch>=0.6.1,<0.7.0" \
         "onnxruntime" "pydub>=0.25" "ml_collections" "resampy>=0.4" "audioread" "six" \
+        "librosa>=0.10" \
     && if [ "${SLIM}" = "1" ]; then \
         /opt/venv/bin/pip uninstall -y triton; \
        fi \

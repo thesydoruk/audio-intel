@@ -1,4 +1,4 @@
-"""Unit tests for the pure sound-event helpers (no torch / PANNs checkpoint).
+"""Unit tests for the pure sound-event helpers (no torch / model checkpoint).
 
 Run: ``python -m pytest tests/test_audio_events.py``
 """
@@ -11,7 +11,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from audio_intel.events.panns import (  # noqa: E402
+from audio_intel.events.framewise import (  # noqa: E402
     events_from_framewise,
     is_speech_label,
     merge_sound_events,
@@ -112,6 +112,29 @@ class AudioEventsTest(unittest.TestCase):
         self.assertEqual(len(merged), 2)
         self.assertAlmostEqual(merged[0]["end"], 2.0, places=3)
         self.assertEqual(merged[1]["label"], "Music")
+
+    def test_merge_across_a_seam_with_another_label_in_between(self) -> None:
+        def ev(start: float, end: float, label: str) -> dict:
+            return {"kind": "sound", "start": start, "end": end, "label": label, "score": 0.9}
+
+        merged = merge_sound_events(
+            [
+                ev(0.44, 27.52, "Music"),
+                ev(27.48, 36.52, "Music"),
+                ev(28.52, 29.92, "Female singing"),
+                ev(35.72, 36.12, "Female singing"),
+                ev(36.48, 45.52, "Music"),
+            ],
+            merge_gap_s=0.2,
+        )
+        self.assertEqual(
+            [(e["label"], e["start"], e["end"]) for e in merged],
+            [
+                ("Music", 0.44, 45.52),
+                ("Female singing", 28.52, 29.92),
+                ("Female singing", 35.72, 36.12),
+            ],
+        )
 
 
 if __name__ == "__main__":

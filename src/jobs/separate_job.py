@@ -14,7 +14,7 @@ Stages, each a checkpoint for cancellation:
    hallucination filter has less to do.
 3. ``embedding``    — the service's speaker vectors for the roster, from each
    speaker's own track, in the same space as the service's stored voices.
-4. ``sound_events`` — PANNs on the background stem: effects without voices.
+4. ``sound_events`` — BEATs on the background stem: effects without voices.
 5. ``finishing``    — one timeline, the roster, and ``tracks`` with the file
    names ``GET /v1/jobs/{id}/files/{name}`` serves.
 """

@@ -113,16 +113,17 @@ class Config:
     max_chunk_gap_s: float
     aed_enabled: bool
     aed_device: str
-    aed_sample_rate: int
-    aed_window_s: float
+    # Local BEATs_strong_1 checkpoint; empty = download the published one into the cache.
+    aed_checkpoint: str
     aed_overlap_s: float
+    aed_smooth_s: float
+    aed_batch_windows: int
     aed_min_score: float
     aed_top_k: int
     aed_merge_gap_s: float
     aed_min_duration_s: float
     aed_exclude_speech: bool
     aed_prompt_allowlist: tuple[str, ...]
-    aed_parallel_workers: int
     diarization_enabled: bool
     diarization_device: str
     diarization_pipeline_model: str
@@ -222,19 +223,19 @@ def load_config() -> Config:
         chunk_pad_s=_float("VAD_CHUNK_PAD_S", 0.2),
         max_chunk_gap_s=_float("VAD_MAX_CHUNK_GAP_S", 0.0),
         aed_enabled=_bool("SOUND_EVENTS_ENABLED", True),
-        # Same default as the other stages; panns_inference falls back to CPU
-        # by itself when no GPU is visible.
+        # Same default as the other stages; the detector falls back to CPU by itself
+        # when no GPU is visible.
         aed_device=_str("SOUND_EVENTS_DEVICE", "cuda"),
-        aed_sample_rate=_int("SOUND_EVENTS_SAMPLE_RATE", 32000),
-        aed_window_s=_float("SOUND_EVENTS_WINDOW_S", 60.0),
-        aed_overlap_s=_float("SOUND_EVENTS_OVERLAP_S", 1.0),
-        aed_min_score=_float("SOUND_EVENTS_MIN_SCORE", 0.35),
+        aed_checkpoint=_str("SOUND_EVENTS_CHECKPOINT", ""),
+        aed_overlap_s=max(0.0, min(_float("SOUND_EVENTS_OVERLAP_S", 1.0), 5.0)),
+        aed_smooth_s=max(0.0, _float("SOUND_EVENTS_SMOOTH_S", 0.2)),
+        aed_batch_windows=max(1, min(_int("SOUND_EVENTS_BATCH_WINDOWS", 16), 256)),
+        aed_min_score=_float("SOUND_EVENTS_MIN_SCORE", 0.3),
         aed_top_k=_int("SOUND_EVENTS_TOP_K", 3),
-        aed_merge_gap_s=_float("SOUND_EVENTS_MERGE_GAP_S", 0.6),
-        aed_min_duration_s=_float("SOUND_EVENTS_MIN_DURATION_S", 0.5),
+        aed_merge_gap_s=_float("SOUND_EVENTS_MERGE_GAP_S", 0.2),
+        aed_min_duration_s=_float("SOUND_EVENTS_MIN_DURATION_S", 0.1),
         aed_exclude_speech=_bool("SOUND_EVENTS_EXCLUDE_SPEECH", True),
         aed_prompt_allowlist=_strs("SOUND_EVENTS_PROMPT_ALLOWLIST", ()),
-        aed_parallel_workers=max(1, min(_int("SOUND_EVENTS_PARALLEL_WORKERS", 1), 8)),
         diarization_enabled=_bool("SPEAKERS_ENABLED", False),
         diarization_device=_str("SPEAKERS_DEVICE", "cuda"),
         diarization_pipeline_model=_str(

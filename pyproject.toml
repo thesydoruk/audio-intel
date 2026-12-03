@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "audio-intel"
-version = "2.4.0"
+version = "3.0.0"
 description = "Audio intelligence: Whisper transcription, CTC alignment, diarization, and sound-event detection"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -46,9 +46,8 @@ server = [
     "fastapi>=0.115",
     "uvicorn>=0.34",
     "python-multipart>=0.0.20",
-    "torchlibrosa>=0.1.0",
-    "librosa>=0.10",
-    "panns-inference>=0.1.1",
+    # BEATs sound events: the kaldi filterbank of torchaudio (torch comes with pyannote).
+    "torchaudio>=2.1",
     # transformers (whisperx alignment) still requires hub < 1.0.
     "huggingface-hub>=0.28.1,<1.0.0",
     "pyannote.audio==4.0.7",
@@ -107,6 +106,7 @@ packages = [
     "audio_intel.common",
     "audio_intel.diarization",
     "audio_intel.events",
+    "audio_intel.events.beats",
     "audio_intel.jobs",
     "audio_intel.quality",
     "audio_intel.server",
@@ -133,6 +133,7 @@ packages = [
 
 [tool.setuptools.package-data]
 "audio_intel.separate" = ["default.yaml"]
+"audio_intel.events.beats" = ["LICENSE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -141,6 +142,13 @@ pythonpath = ["src"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+# Vendored BEATs code stays as upstream ships it, so it can be diffed against the source.
+extend-exclude = [
+    "src/events/beats/model.py",
+    "src/events/beats/backbone.py",
+    "src/events/beats/modules.py",
+]
+force-exclude = true
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP"]

@@ -11,7 +11,8 @@ client compatibility) and adds ``languages`` (distinct, in order of appearance).
 discriminated by ``kind``:
   - ``"speech"`` → ``text``, ``confidence``, optional per-chunk ``language``,
     optional ``speaker_id`` when diarization is enabled.
-  - ``"sound"``  → AudioSet ``label`` (English), class ``index``, ``score`` and
+  - ``"sound"``  → AudioSet ``label`` (English), ``index`` among the 447 strong-label
+    classes of the BEATs model, ``score`` and
     ``prompt_relevant`` (whether it should be fed to downstream LLMs).
 
 Per-request form flags (default ``false``): ``align``, ``diarize``, ``sound_events``.
@@ -141,6 +142,7 @@ def transcribe(
     aed_merge_gap_s: float | None = Form(None),
     aed_min_duration_s: float | None = Form(None),
     aed_exclude_speech: bool | None = Form(None),
+    aed_smooth_s: float | None = Form(None),
     aed_debug_top_n: int = Form(0),
     align: bool = Form(False),
     diarize: bool = Form(False),
@@ -168,6 +170,7 @@ def transcribe(
         aed_merge_gap_s=aed_merge_gap_s,
         aed_min_duration_s=aed_min_duration_s,
         aed_exclude_speech=aed_exclude_speech,
+        aed_smooth_s=aed_smooth_s,
     )
 
     tmp_path = _spool_upload(file)

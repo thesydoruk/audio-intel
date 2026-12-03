@@ -45,7 +45,7 @@ Hooks on each commit:
 - **ruff** — lint (`--fix`) and format for `*.py`
 - **mdformat** — format `*.md`
 
-Unit tests mock model loads and do not download Whisper, pyannote, PANNs, BS-RoFormer
+Unit tests mock model loads and do not download Whisper, pyannote, BEATs, BS-RoFormer
 or SpeechBrain weights; the separation tests run on stub backends. Work on the
 separation pipeline is described in
 [docs/separate/DEVELOPMENT.md](../docs/separate/DEVELOPMENT.md). Do not commit `.env`, tokens, audio fixtures, or cache directories

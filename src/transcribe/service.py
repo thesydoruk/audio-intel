@@ -2,7 +2,7 @@
 
 Pipeline:
   1. Prepare :class:`~audio_intel.audio.workspace.MediaWorkspace`: convert input once
-     to 16 kHz (+ 32 kHz if AED).
+     to 16 kHz (every stage, sound events included, reads that WAV).
   2. Run Silero VAD on the prepared 16 kHz WAV, then group regions into chunks.
   3. Transcribe each chunk by reading windows from the prepared WAV.
   4. Optionally align, diarize, and detect sound events — all reading from workspace files.
@@ -33,7 +33,7 @@ from audio_intel.diarization.chunks import merge_speaker_ids_by_embedding, remap
 from audio_intel.diarization.embeddings import SpeakerEmbedder
 from audio_intel.diarization.merge import assign_speakers_to_segments, build_speaker_roster
 from audio_intel.diarization.pyannote import SpeakerDiarizer
-from audio_intel.events.panns import AedParams, AudioEventDetector
+from audio_intel.events.detector import AedParams, AudioEventDetector
 from audio_intel.jobs.separate_job import SeparationEngine
 from audio_intel.transcribe.alignment import (
     alignment_preload_languages,
@@ -260,9 +260,7 @@ class Transcriber:
     def detect_sounds_file(self, path: str, *, priority: int = 1) -> list[dict]:
         """Sound events of one file (a background stem) from the batch lane."""
         self._priority_local.priority = priority
-        with MediaWorkspace.prepare(
-            path, need_aed=True, aed_sample_rate=self.cfg.aed_sample_rate
-        ) as media:
+        with MediaWorkspace.prepare(path) as media:
             events, _debug = self._detect_sounds(media)
         return events
 
@@ -371,11 +369,7 @@ class Transcriber:
         run_started = time.perf_counter()
         run_aed = sound_events and self.aed is not None
 
-        with MediaWorkspace.prepare(
-            path,
-            need_aed=run_aed,
-            aed_sample_rate=cfg.aed_sample_rate,
-        ) as media:
+        with MediaWorkspace.prepare(path) as media:
             total_s = round(media.duration_s, 3)
             log.info(
                 "Transcription starting: %.1fs audio, language=%s, "
@@ -1010,8 +1004,8 @@ class Transcriber:
         aed_overrides: dict | None = None,
         aed_debug_top_n: int = 0,
     ) -> tuple[list[dict], list[dict]]:
-        """Run PANNs sound-event detection at 32 kHz; never fails the request."""
-        if self.aed is None or media.aed_path is None:
+        """Run sound-event detection on the 16 kHz WAV; never fails the request."""
+        if self.aed is None:
             return [], []
         with self._group_aed.use():
             return self._detect_sounds_loaded(media, aed_overrides, aed_debug_top_n)
@@ -1027,13 +1021,11 @@ class Transcriber:
             # Keep full precision — rounding up to 0.1s overshoots the WAV and
             # can leave AED with a past-EOF tail window.
             duration_s = media.duration_s
-            log.info(
-                "Sound detection starting: %.1fs at %d Hz", duration_s, self.cfg.aed_sample_rate
-            )
+            log.info("Sound detection starting: %.1fs", duration_s)
             params = AedParams.from_config(self.cfg).with_overrides(aed_overrides)
             with self._tokens.hold(self._priority()):
                 events, debug = self.aed.detect_file(  # type: ignore[union-attr]
-                    media.aed_path,
+                    media.whisper_path,
                     params=params,
                     debug_top_n=aed_debug_top_n,
                     duration_s=duration_s,
@@ -1093,7 +1085,7 @@ def _restore_tf32(cfg: Config) -> None:
     """pyannote disables TF32 process-wide on load; re-enable it when configured.
 
     TF32 trades a little matmul precision for speed on Ampere and newer cards.
-    pyannote turns it off for reproducible diarization, which also slows PANNs
+    pyannote turns it off for reproducible diarization, which also slows BEATs
     and wav2vec2 in the same process. Off by default: pyannote's choice stands
     unless ``TORCH_ALLOW_TF32=1``.
     """

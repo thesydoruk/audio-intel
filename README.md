@@ -15,7 +15,7 @@ speaker diarization, speaker voice vectors, sound events and word-level alignmen
 | Alignment       | WhisperX CTC               | Precise word-level timestamps                       |
 | Diarization     | pyannote 4.x (community-1) | `speaker_id` on each speech segment, speaker roster |
 | Speaker vectors | WeSpeaker (community-1)    | A 256-d voice embedding per speaker                 |
-| Sound events    | PANNs CNN14 / AudioSet     | Non-speech events with labels and scores            |
+| Sound events    | BEATs / AudioSet strong    | Non-speech events with labels and scores            |
 
 Input: anything ffmpeg can decode (wav, mp3, m4a, ogg, mp4, mov, …). One file per request.
 
@@ -59,8 +59,8 @@ The Docker image and the `cu128` torch index below cover every card from Ampere 
 (RTX 50xx).
 
 **Disk.** The Docker image is about 6 GB to download (13 GB unpacked). Models are downloaded
-on first use into a cache that survives restarts: Whisper `large-v3` about 3 GB, pyannote and
-PANNs a few hundred MB, the separation models (BS-RoFormer 640 MB, SepFormer) on the first
+on first use into a cache that survives restarts: Whisper `large-v3` about 3 GB, pyannote a few hundred MB,
+the sound-event model (BEATs) 364 MB, the separation models (BS-RoFormer 640 MB, SepFormer) on the first
 separation job. Each job keeps its input, tracks (24-bit 48 kHz WAVs, so a few hundred MB
 per hour of audio) and stage cache in `JOBS_DIR` until `JOBS_RESULT_TTL_H` expires.
 
@@ -80,14 +80,13 @@ If that prints your GPU, start the service:
 docker run -d --name audio-intel --gpus all --restart unless-stopped \
   -p 8080:8080 \
   -v audio-intel-models:/var/lib/whisper \
-  -v audio-intel-panns:/root/panns_data \
   -v audio-intel-jobs:/var/lib/jobs \
   -e HF_HOME=/var/lib/whisper -e TORCH_HOME=/var/lib/whisper/torch \
   -e JOBS_DIR=/var/lib/jobs \
-  ghcr.io/thesydoruk/audio-intel:2.4.0
+  ghcr.io/thesydoruk/audio-intel:3.0.0
 ```
 
-The named volumes keep downloaded models (Whisper, pyannote, PANNs, BS-RoFormer) and separation
+The named volumes keep downloaded models (Whisper, pyannote, BEATs, BS-RoFormer) and separation
 jobs across restarts and upgrades. On the first start
 the container downloads Whisper before it answers, so give it a few minutes, then check:
 
@@ -96,7 +95,7 @@ curl http://localhost:8080/health
 ```
 
 ```json
-{"status": "ok", "version": "2.4.0", "model": "large-v3", "diarization_enabled": false,
+{"status": "ok", "version": "3.0.0", "model": "large-v3", "diarization_enabled": false,
  "speaker_embedding_model": null, "alignment_enabled": false}
 ```
 
@@ -121,8 +120,8 @@ docker compose logs -f        # watch the first-start model download
 curl http://localhost:8080/health
 ```
 
-Models are cached in `./data/whisper` and `./data/panns`, separation jobs in `./data/jobs`
-(override with `MODEL_CACHE_HOST_DIR` / `PANNS_CACHE_HOST_DIR` / `JOBS_HOST_DIR`). Pin another
+Models are cached in `./data/whisper`, separation jobs in `./data/jobs`
+(override with `MODEL_CACHE_HOST_DIR` / `JOBS_HOST_DIR`). Pin another
 release with `AUDIO_INTEL_VERSION=x.y.z` in `.env`.
 
 To build the image from your checkout instead of pulling it (about 10 minutes):
@@ -226,15 +225,15 @@ delete the downloaded models:
 
 ```bash
 docker rm -f audio-intel
-docker rmi ghcr.io/thesydoruk/audio-intel:2.4.0
-docker volume rm audio-intel-models audio-intel-panns audio-intel-jobs   # models and jobs (optional)
+docker rmi ghcr.io/thesydoruk/audio-intel:3.0.0
+docker volume rm audio-intel-models audio-intel-jobs   # models and jobs (optional)
 ```
 
 **Docker Compose** — from the clone:
 
 ```bash
 docker compose down --rmi all                       # container, network and image
-rm -rf data/whisper/* data/panns/* data/jobs/*      # models and jobs (optional)
+rm -rf data/whisper/* data/jobs/*                   # models and jobs (optional)
 ```
 
 If you built locally, add `-f docker-compose.build.yml` to the `down` command so the
@@ -244,7 +243,7 @@ If you built locally, add `-f docker-compose.build.yml` to the `down` command so
 
 ```bash
 ./scripts/uninstall.sh            # keeps models and .env
-./scripts/uninstall.sh --purge    # also deletes data/whisper, data/panns and .env
+./scripts/uninstall.sh --purge    # also deletes data/whisper and .env
 ```
 
 ```powershell
@@ -293,7 +292,7 @@ over `.env`. Every variable is documented with its values and effect in
 | `MAX_QUEUED_REQUESTS`      | `8`         | Requests allowed to wait; beyond that the server answers `503`                                                   |
 | `ASR_PARALLEL_WORKERS`     | `1`         | Whisper decode workers per request: faster on long files, a little more VRAM                                     |
 | `SPEAKERS_ENABLED`         | `0`         | Load diarization (needs `HF_TOKEN`, see above)                                                                   |
-| `SOUND_EVENTS_ENABLED`     | `1`         | Load PANNs for sound events                                                                                      |
+| `SOUND_EVENTS_ENABLED`     | `1`         | Allow sound events (BEATs loads on the first `sound_events=true` request)                                        |
 | `WORD_ALIGN_ENABLED`       | `0`         | Load WhisperX CTC alignment models                                                                               |
 | `AUDIO_INTEL_PORT`         | `8080`      | HTTP port                                                                                                        |
 
@@ -313,7 +312,7 @@ Variable groups:
 | `MODEL_CACHE_DIR`                                                            | Model cache (HF + faster-whisper)                        |
 | `HF_TOKEN`                                                                   | Hugging Face token for pyannote                          |
 | `VAD_*`                                                                      | Silero VAD and chunk splitting                           |
-| `SOUND_EVENTS_*`                                                             | PANNs — sound events                                     |
+| `SOUND_EVENTS_*`                                                             | BEATs — sound events                                     |
 | `SPEAKERS_*`                                                                 | pyannote — speakers + embeddings                         |
 | `WORD_ALIGN_*`                                                               | WhisperX CTC alignment                                   |
 | `GPU_PARALLEL`, `UNLOAD_IDLE_MODELS`, `MODEL_IDLE_TTL_S`, `TORCH_ALLOW_TF32` | GPU sharing, idle unload, TF32                           |
@@ -324,7 +323,7 @@ Variable groups:
 [`src/separate/default.yaml`](src/separate/default.yaml) jobs should change (only the keys it
 lists; the rest keep their defaults); `SEPARATE_DEVICE` defaults to `ASR_DEVICE`.
 
-`MODEL_CACHE_HOST_DIR`, `PANNS_CACHE_HOST_DIR`, `JOBS_HOST_DIR`, `AUDIO_INTEL_VERSION` and
+`MODEL_CACHE_HOST_DIR`, `JOBS_HOST_DIR`, `AUDIO_INTEL_VERSION` and
 `CUDA_VISIBLE_DEVICES` are read only by Docker Compose, not by the Python app.
 
 ## HTTP API
@@ -357,8 +356,8 @@ OpenAI-compatible multipart endpoint. **One file per request.**
 | `response_format`               | `verbose_json` | `verbose_json` or `text`             |
 | `align`                         | `false`        | WhisperX CTC alignment               |
 | `diarize`                       | `false`        | Speaker diarization                  |
-| `sound_events`                  | `false`        | PANNs sound events                   |
-| `aed_min_score`, `aed_top_k`, … | server default | Per-request AED tuning               |
+| `sound_events`                  | `false`        | Sound events (BEATs)                 |
+| `aed_min_score`, `aed_smooth_s`, … | server default | Per-request AED tuning            |
 | `aed_debug_top_n`               | `0`            | Top-N AudioSet peaks for diagnostics |
 
 A post-ASR stage runs only when it is enabled on the server (`*_ENABLED=1`) **and** requested
@@ -409,8 +408,8 @@ One timeline in `segments`, speech and sounds sorted by time and told apart by `
 
 - `speech` segments: `text`, `confidence`, optionally `language`, `speaker_id`, `words[]`
   (with `align=true`).
-- `sound` segments: AudioSet `label` and class `index`, `score`, and `prompt_relevant`
-  (whether it is worth feeding to a downstream LLM).
+- `sound` segments: AudioSet `label`, class `index` among the 447 strong-label classes of the
+  model, `score`, and `prompt_relevant` (whether it is worth feeding to a downstream LLM).
 - `languages`: every detected language in order of appearance; `language` is the first,
   for OpenAI compatibility.
 - `confidence`: duration-weighted mean over speech.
@@ -427,7 +426,7 @@ The same upload becomes a **separation job**: the answer is `202` with `{"id", "
 at a time, `BATCH_QUEUE_MAX` waiting, `503` beyond that). The job separates the recording into
 one 48 kHz track per speaker plus the background bed, transcribes every speaker track on its
 own (speaker known before decoding, no diarization), embeds each speaker from its track, and
-with `sound_events=true` runs PANNs on the background stem. `language` and `align` apply as
+with `sound_events=true` runs BEATs on the background stem. `language` and `align` apply as
 for a plain request.
 
 ```bash
@@ -504,9 +503,8 @@ upload (1 file) → MediaWorkspace → VAD → Whisper (parallel chunks)
                 → [align] → [diarize ∥ sound_events] → JSON
 ```
 
-1. **Decode once.** The upload is converted into a temporary `MediaWorkspace`: a 16 kHz mono
-   WAV for speech stages and, with `sound_events`, a 32 kHz one for PANNs. One ffmpeg run
-   writes both, and every later stage reads windows from these files instead of
+1. **Decode once.** The upload is converted into a temporary `MediaWorkspace`: one 16 kHz mono
+   WAV that every later stage, sound events included, reads windows from instead of
    re-decoding. The directory is deleted when the request finishes.
 1. **Find speech.** Silero VAD streams through the 16 kHz WAV in blocks (`VAD_STREAM_BLOCK_S`)
    without loading the whole file, and cuts speech into chunks of at most `VAD_MAX_CHUNK_S`.
@@ -520,12 +518,14 @@ upload (1 file) → MediaWorkspace → VAD → Whisper (parallel chunks)
      then linked across chunks by voice: first within the overlap, then against every
      speaker seen so far, and a final pass merges duplicate ids whose voices match
      (`SPEAKERS_LINK_THRESHOLD`). `SPEAKERS_CHUNK_S=0` diarizes the file in one pass.
-   - **Sound events** run PANNs over 60 s windows in parallel
-     (`SOUND_EVENTS_PARALLEL_WORKERS`); diarization and sound events run side by side.
+   - **Sound events** run BEATs fine-tuned on AudioSet strong labels (447 classes, 40 ms
+     frames) over 10 s windows, `SOUND_EVENTS_BATCH_WINDOWS` at a time; a short take is
+     padded to 10 s. Framewise probabilities are smoothed over `SOUND_EVENTS_SMOOTH_S` and
+     thresholded into events. Diarization and sound events run side by side.
 
 Whisper, VAD (one copy per concurrent request), and the alignment models for
 `WORD_ALIGN_PRELOAD` languages load at startup.
-PANNs, pyannote, and alignment models for other languages load on the first request that
+BEATs, pyannote, and alignment models for other languages load on the first request that
 needs them, which keeps startup VRAM low on shared GPUs.
 
 ### Separation jobs
@@ -545,7 +545,7 @@ separate=true → JOBS_DIR/<id>/ → batch lane (BATCH_CONCURRENT_JOBS)
 1. **Transcribe each track** with the same Whisper as interactive requests. The speaker is
    known before decoding, and with the music gone the hallucination filter has less to do.
 1. **Embed** each speaker from their own track, in the same space as `/v1/speakers/embed`.
-1. **Sound events** (with `sound_events=true`) run PANNs on the background track.
+1. **Sound events** (with `sound_events=true`) run BEATs on the background track.
 
 Every GPU stage of a job takes a GPU token at batch priority, so interactive requests get the
 card first at each stage boundary. A job's stage cache lives in `JOBS_DIR/cache`.
@@ -579,7 +579,7 @@ src/                         # import: audio_intel.*
 ├── align/                   # WhisperX CTCAligner
 ├── quality/                 # text normalization
 ├── diarization/             # pyannote + speaker merge/embeddings
-├── events/                  # PANNs AED
+├── events/                  # BEATs sound events (model code vendored in beats/)
 ├── jobs/                    # job store (SQLite), batch lane, separation job
 ├── separate/                # speaker separation pipeline (runs as a job)
 └── server/                  # FastAPI app
@@ -591,7 +591,7 @@ scripts/                     # setup / run / uninstall, smoke checks, eval scrip
 
 ```bash
 pip install -e .              # core: faster-whisper, decode
-pip install -e ".[server]"    # + FastAPI, pyannote, PANNs
+pip install -e ".[server]"    # + FastAPI, pyannote, torchaudio (BEATs)
 pip install -e ".[vad]"       # + silero-vad
 pip install -e ".[separate]"  # + audio-separator (BS-RoFormer), SpeechBrain (SepFormer, ECAPA)
 pip install -e ".[clearvoice]" # + ClearerVoice enhancement / super-resolution (optional)
@@ -675,7 +675,12 @@ Third-party libraries and pretrained models keep their own licenses and terms.
 In particular, pyannote checkpoints on Hugging Face
 (`pyannote/speaker-diarization-community-1`, CC-BY-4.0) are gated:
 accept their conditions and set `HF_TOKEN` before enabling diarization.
-Whisper, Silero VAD, WhisperX align models, PANNs / AudioSet assets, and the separation
+The sound-event model is BEATs (Microsoft, MIT) fine-tuned on AudioSet strong labels
+(Google, CC BY 4.0) by [PretrainedSED](https://github.com/fschmid56/PretrainedSED) (MIT). Its
+inference code is vendored in `src/events/beats/` with those notices; its checkpoint
+`BEATs_strong_1.pt` is downloaded from the PretrainedSED release on first use, and that
+release states no licence of its own for the checkpoint.
+Whisper, Silero VAD, WhisperX align models, the sound-event checkpoint, and the separation
 models (BS-RoFormer through audio-separator, SpeechBrain SepFormer / ECAPA, optional
 ClearerVoice) are downloaded
 separately and are not redistributed in this repository; see

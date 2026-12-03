@@ -44,7 +44,7 @@ if (-not (Test-Path ".env")) {
     Write-Host "Created .env from .env.example"
 }
 
-New-Item -ItemType Directory -Force -Path "data\whisper", "data\panns" | Out-Null
+New-Item -ItemType Directory -Force -Path "data\whisper" | Out-Null
 
 Write-Host ""
 Write-Host "Setup complete."

@@ -1,6 +1,6 @@
 """Model groups that load on first use and may leave the GPU when idle.
 
-The service holds several independent model stacks (Whisper, pyannote, PANNs,
+The service holds several independent model stacks (Whisper, pyannote, BEATs,
 wav2vec2 aligners). Loading any of them takes seconds and gigabytes of VRAM, so
 they stay resident once loaded; on a GPU shared with other services that is
 not always affordable. A :class:`ModelGroup` wraps one such stack:

@@ -43,7 +43,7 @@ if [[ ! -f .env ]]; then
   echo "Created .env from .env.example"
 fi
 
-mkdir -p data/whisper data/panns
+mkdir -p data/whisper
 
 echo
 echo "Setup complete."

@@ -1,8 +1,8 @@
 """Prepare arbitrary media into pipeline-ready PCM files for the duration of one run.
 
-``MediaWorkspace`` decodes the upload once into ``whisper_16k.wav`` (and optionally
-``aed_32k.wav``) so Whisper, VAD, alignment, and PANNs all read the same PCM
-without repeated ffmpeg calls.
+``MediaWorkspace`` decodes the upload once into ``whisper_16k.wav`` so Whisper, VAD,
+alignment, diarization and sound events all read the same PCM without repeated
+ffmpeg calls.
 """
 
 from __future__ import annotations
@@ -103,7 +103,7 @@ class MediaWorkspace:
     """Ephemeral decoded copies of one input file.
 
     Created at the start of a pipeline run; every downstream stage reads from
-    ``whisper_16k`` / ``aed_32k`` instead of re-decoding the original upload.
+    ``whisper_16k`` instead of re-decoding the original upload.
     Removed automatically when the workspace is closed.
     """
 
@@ -111,18 +111,10 @@ class MediaWorkspace:
     root: Path
     duration_s: float
     whisper_16k: Path
-    aed_32k: Path | None = None
-    aed_sample_rate: int = 32000
 
     @classmethod
-    def prepare(
-        cls,
-        source_path: str | Path,
-        *,
-        need_aed: bool = False,
-        aed_sample_rate: int = 32000,
-    ) -> MediaWorkspace:
-        """Decode ``source_path`` into all PCM variants needed for one pipeline run."""
+    def prepare(cls, source_path: str | Path) -> MediaWorkspace:
+        """Decode ``source_path`` into the 16 kHz mono PCM one pipeline run reads."""
         source_path = Path(source_path)
         if not source_path.exists():
             raise FileNotFoundError(source_path)
@@ -140,14 +132,9 @@ class MediaWorkspace:
                 root,
             )
 
-            outputs: list[tuple[Path, int]] = [(whisper_16k, SAMPLE_RATE)]
-            aed_32k: Path | None = None
-            if need_aed:
-                aed_32k = root / f"aed_{aed_sample_rate}.wav"
-                outputs.append((aed_32k, aed_sample_rate))
             convert_to_wavs(
                 source_path,
-                outputs,
+                [(whisper_16k, SAMPLE_RATE)],
                 timeout_s=convert_timeout_s(source_duration_s),
             )
 
@@ -163,37 +150,19 @@ class MediaWorkspace:
             root=root,
             duration_s=duration_s,
             whisper_16k=whisper_16k,
-            aed_32k=aed_32k,
-            aed_sample_rate=aed_sample_rate,
         )
-        log.info(
-            "Media workspace ready: %.1fs, whisper_16k=%s%s",
-            duration_s,
-            whisper_16k.name,
-            f", aed_{aed_sample_rate}={aed_32k.name}" if aed_32k else "",
-        )
+        log.info("Media workspace ready: %.1fs, whisper_16k=%s", duration_s, whisper_16k.name)
         return workspace
 
     @property
     def whisper_path(self) -> str:
-        """16 kHz mono WAV path for Whisper, VAD, alignment, and diarization."""
+        """16 kHz mono WAV path for Whisper, VAD, alignment, diarization and sound events."""
         return str(self.whisper_16k)
-
-    @property
-    def aed_path(self) -> str | None:
-        """32 kHz mono WAV path for PANNs sound-event detection."""
-        return str(self.aed_32k) if self.aed_32k is not None else None
 
     def read_whisper_window(self, start_s: float, end_s: float) -> np.ndarray:
         """Load a ``[start_s, end_s]`` slice from the prepared 16 kHz WAV."""
         duration_s = max(0.0, end_s - start_s)
         return load_audio_window(self.whisper_path, SAMPLE_RATE, start_s, duration_s)
-
-    def read_aed_window(self, start_s: float, duration_s: float) -> np.ndarray:
-        """Load a slice from the prepared AED WAV."""
-        if self.aed_32k is None:
-            raise RuntimeError("AED WAV was not prepared for this workspace")
-        return load_audio_window(self.aed_path, self.aed_sample_rate, start_s, duration_s)  # type: ignore[arg-type]
 
     def close(self) -> None:
         if self.root.exists():

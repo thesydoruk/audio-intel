@@ -32,6 +32,7 @@ def build_aed_overrides(
     aed_merge_gap_s: float | None,
     aed_min_duration_s: float | None,
     aed_exclude_speech: bool | None,
+    aed_smooth_s: float | None = None,
 ) -> dict[str, float | int | bool | None]:
     return {
         "min_score": aed_min_score,
@@ -39,6 +40,7 @@ def build_aed_overrides(
         "merge_gap_s": aed_merge_gap_s,
         "min_duration_s": aed_min_duration_s,
         "exclude_speech": aed_exclude_speech,
+        "smooth_s": aed_smooth_s,
     }
 
 
