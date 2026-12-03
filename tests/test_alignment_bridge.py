@@ -355,6 +355,51 @@ class ApplyAlignmentPerLanguageTest(unittest.TestCase):
         self.assertEqual(updated[0]["text"], "привіт")
         self.assertEqual(updated[1]["text"], "hello")
 
+    def test_word_edges_follow_the_sound_of_the_chunk(self) -> None:
+        """The CTC model's edges sit inside the word; the response has where it sounds."""
+        import numpy as np
+        from audio_intel.audio.chunking import Chunk
+
+        cfg = replace(load_config(), alignment_enabled=True, alignment_language="en")
+        with (
+            mock.patch("audio_intel.transcribe.service.WhisperEngine"),
+            mock.patch("audio_intel.transcribe.service.VadPipeline"),
+            mock.patch("audio_intel.transcribe.service.AudioEventDetector"),
+            mock.patch("audio_intel.transcribe.service.SpeakerDiarizer"),
+            mock.patch("audio_intel.transcribe.service.SpeakerEmbedder"),
+            mock.patch("audio_intel.align.CTCAligner"),
+        ):
+            transcriber = Transcriber(cfg)
+
+        # The chunk starts 10 s into the file: 0.5 s of silence, 1 s of voice, 0.5 s of silence.
+        rate = 16000
+        tone = 0.5 * np.sin(2 * np.pi * 200 * np.arange(rate) / rate)
+        audio = np.concatenate([np.zeros(rate // 2), tone, np.zeros(rate // 2)]).astype(np.float32)
+        media = mock.MagicMock()
+        media.whisper_path = "whisper.wav"
+        media.read_whisper_window.return_value = audio
+        speech = [{"kind": "speech", "start": 10.4, "end": 11.6, "text": "hello there"}]
+
+        def fake_align(language: str, subset: list[dict], **_kwargs):
+            words = [
+                {"word": "hello", "start": 10.6, "end": 10.9, "probability": 0.9},
+                {"word": "there", "start": 11.0, "end": 11.4, "probability": 0.9},
+            ]
+            merged = [{**subset[0], "start": 10.6, "end": 11.4, "words": words}]
+            return merged, 0, "2026-01-01T00:00:00+00:00"
+
+        with mock.patch.object(transcriber, "_align_segment_subset", side_effect=fake_align):
+            updated, _meta = transcriber._apply_alignment(
+                media, speech, ["en"], 12.0, None, chunks=[Chunk(10.0, 12.0)]
+            )
+
+        hello, there = updated[0]["words"]
+        self.assertAlmostEqual(hello["start"], 10.5, places=2)
+        self.assertEqual(hello["end"], 11.0)
+        self.assertEqual(there["start"], 11.0)
+        self.assertAlmostEqual(there["end"], 11.5, places=2)
+        self.assertEqual((updated[0]["start"], updated[0]["end"]), (hello["start"], there["end"]))
+
 
 class AlignedConfidenceTest(unittest.TestCase):
     """Alignment moves timestamps only; confidence must survive into the response."""

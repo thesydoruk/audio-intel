@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 
+from audio_intel.align.edges import LevelWindow, settle_word_edges
 from audio_intel.audio.chunking import Chunk
 from audio_intel.audio.workspace import MediaWorkspace
 from audio_intel.common.gpu_tokens import GpuTokens
@@ -710,6 +711,8 @@ class Transcriber:
         applied = False
         job_errors = 0
 
+        windows: list[LevelWindow | None] = [None] * len(speech_segments)
+
         def run_job(
             language: str, chunk: Chunk | None, indices: list[int]
         ) -> tuple[list[int], list[dict], int, str | None, bool]:
@@ -719,6 +722,9 @@ class Transcriber:
             if chunk is not None:
                 audio = media.read_whisper_window(chunk.start, chunk.end)
                 time_offset = chunk.start
+                window = LevelWindow.of(audio, offset_s=chunk.start)
+                for index in indices:
+                    windows[index] = window
             try:
                 merged, group_failed, group_aligned_at = self._align_segment_subset(
                     language,
@@ -784,6 +790,10 @@ class Transcriber:
         if not applied:
             meta["alignment_failed"] = True
             return speech_segments, meta
+
+        # The CTC model places characters, not the sound around them: next to a pause
+        # a word's edges are moved out to where its sound starts and stops.
+        updated = settle_word_edges(updated, windows)
 
         meta.update(
             {

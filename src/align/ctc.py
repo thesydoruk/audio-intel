@@ -38,9 +38,8 @@ log = logging.getLogger("audio-intel")
 SAMPLE_RATE = 16000
 # wav2vec2's convolutional front end needs at least this many samples.
 _MIN_MODEL_SAMPLES = 400
-# Gap-filling methods :mod:`audio_intel.align.forced` implements; any other value of
-# ``WORD_ALIGN_INTERPOLATE_METHOD`` goes through ``whisperx.align`` as before.
-_OWN_INTERPOLATION = ("nearest", "linear")
+# Values of ``WORD_ALIGN_INTERPOLATE_METHOD``; anything else is read as ``nearest``.
+_INTERPOLATION = ("nearest", "linear")
 
 GpuGuard = Callable[[], AbstractContextManager[Any]]
 
@@ -61,6 +60,13 @@ class CTCAligner:
         language: str,
         device: str,
     ) -> None:
+        if config.interpolate_method not in _INTERPOLATION:
+            log.warning(
+                "WORD_ALIGN_INTERPOLATE_METHOD=%r is not one of %s; using nearest",
+                config.interpolate_method,
+                " | ".join(_INTERPOLATION),
+            )
+            config = replace(config, interpolate_method="nearest")
         self.config = config
         self.device = config.device or device
         self.language = language
@@ -156,32 +162,7 @@ class CTCAligner:
             for seg in transcript.segments
         ]
 
-        if self.config.interpolate_method in _OWN_INTERPOLATION:
-            aligned_segments = self._align(wx_segments, align_model, metadata, audio, guard)
-        else:
-            # ``whisperx.align`` returns one entry per sentence: call it per segment
-            # so the sentences of each can be put back together.
-            aligned_segments = []
-            audio_s = _audio_seconds(audio)
-            for segment in wx_segments:
-                window = segment
-                if audio_s is not None and segment["start"] < audio_s < segment["end"]:
-                    window = {**segment, "end": audio_s}
-                with guard():
-                    sentences = whisperx.align(
-                        [window],
-                        align_model,
-                        metadata,
-                        audio,
-                        self.device,
-                        interpolate_method=self.config.interpolate_method,
-                        return_char_alignments=False,
-                    )["segments"]
-                aligned_segments.append(
-                    join_sentences(
-                        segment["text"], sentences, start_s=segment["start"], end_s=segment["end"]
-                    )
-                )
+        aligned_segments = self._align(wx_segments, align_model, metadata, audio, guard)
 
         segments = self._map_aligned_segments(
             transcript.segments,

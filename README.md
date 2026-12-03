@@ -566,7 +566,14 @@ upload (1 file) → MediaWorkspace → VAD → Whisper (parallel chunks)
      segment keeps its text and gets the words of all its sentences; its start and end become
      those of its first and last word. The words are placed over the whole stretch Whisper
      gave the segment (cut at the end of the audio), so a pause inside a line does not pull
-     the words after it forward.
+     the words after it forward. A CTC model marks where a character is emitted, not where
+     its sound starts and stops, so next to a pause the edges of a word are then moved out
+     to where its sound does (the level 30 dB below the word's loudest 10 ms, and above the
+     background): a clip cut at a segment's start and end holds the whole first and last
+     word. An edge never passes the neighbouring word, and it stays where the model put it
+     when the sound runs on for longer than 0.5 s after a word (0.3 s before it) with no
+     recognised word there: that is speech the recogniser left out, a laugh or music, not
+     the word.
    - **Diarization** runs pyannote on in-memory windows of the 16 kHz WAV. Files longer than
      `SPEAKERS_CHUNK_S` (default 600 s) are diarized in overlapping chunks in parallel
      (`SPEAKERS_PARALLEL_WORKERS`). Speakers are
