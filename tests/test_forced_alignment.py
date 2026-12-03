@@ -76,6 +76,30 @@ class TrellisTest(unittest.TestCase):
         self.assertEqual([(s.start, s.end) for s in spans], [(0, 3), (3, 5), (5, 6)])
         self.assertTrue(all(0.0 < s.score <= 1.0 for s in spans))
 
+    def test_backtrack_charges_every_path_for_the_whole_window(self) -> None:
+        # "a", a faint "b" right after it, a noisy pause, then the real "b" in the last
+        # frame. Stopping at the faint one sums to more than the true path does, because
+        # it leaves the pause and the real "b" unpaid; over the whole window it loses.
+        probs = np.full((9, len(DICTIONARY)), 0.02, dtype=np.float32)
+        probs[0, 2] = 0.9
+        probs[1, 3], probs[1, 0] = 0.3, 0.6
+        probs[2:8, 0] = 0.6
+        probs[8, 3] = 0.9
+        emission = np.log(probs)
+        tokens = [2, 3]
+        trellis = build_trellis(emission, tokens, 0)
+        self.assertEqual(int(np.argmax(trellis[:, -1])), 2)  # where WhisperX would stop
+        path = backtrack(trellis, emission, tokens, 0)
+        assert path is not None
+        self.assertEqual([(s.start, s.end) for s in merge_repeats(path)], [(0, 8), (8, 9)])
+
+    def test_backtrack_leaves_a_trailing_silence_out_of_the_last_token(self) -> None:
+        emission = _emission([2, 3, 0, 0, 0, 0, 0])
+        tokens = [2, 3]
+        path = backtrack(build_trellis(emission, tokens, 0), emission, tokens, 0)
+        assert path is not None
+        self.assertEqual([(s.start, s.end) for s in merge_repeats(path)], [(0, 1), (1, 2)])
+
     def test_backtrack_fails_when_there_are_more_tokens_than_frames(self) -> None:
         emission = _emission([2, 3])
         tokens = [2, 3, 4, 2]

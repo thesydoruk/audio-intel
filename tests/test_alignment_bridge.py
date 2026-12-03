@@ -239,6 +239,36 @@ class SentencesStayInTheirSegmentTest(unittest.TestCase):
         self.assertGreaterEqual(mapped[1].start, 0.2)
 
 
+class SegmentPastTheAudioTest(unittest.TestCase):
+    """A segment Whisper ends after the audio keeps its word times inside the audio."""
+
+    DICTIONARY = {"<pad>": 0, "|": 1, "a": 2, "b": 3}
+
+    def test_word_times_are_not_stretched_over_the_missing_audio(self) -> None:
+        aligner = CTCAligner(AlignmentConfig(), language="en", device="cpu")
+        # 0.2 s of audio, ten 20 ms frames; Whisper says the segment runs to 0.4 s.
+        audio = np.zeros(3200, dtype=np.float32)
+        probs = np.full((10, 4), 0.02, dtype=np.float32)
+        # frames:                    a  -  -  -  |  -  b  -  -  -
+        for frame, symbol in enumerate([2, 0, 0, 0, 1, 0, 3, 0, 0, 0]):
+            probs[frame, symbol] = 0.9
+        metadata = {"dictionary": self.DICTIONARY, "language": "en", "type": "torchaudio"}
+        splitter = mock.Mock()
+        splitter.span_tokenize.return_value = [(0, 3)]
+        with (
+            mock.patch.object(aligner, "_emissions", return_value={0: np.log(probs)}),
+            mock.patch.object(aligner, "_sentence_splitter", return_value=splitter),
+        ):
+            (aligned,) = aligner._align(
+                [{"start": 0.0, "end": 0.4, "text": "a b"}], object(), metadata, audio, nullcontext
+            )
+
+        words = aligned["words"]
+        self.assertEqual([w["word"] for w in words], ["a", "b"])
+        self.assertEqual(words[1]["start"], 0.12)  # frame 6 of 20 ms frames, not of 40 ms ones
+        self.assertLessEqual(aligned["end"], 0.2)
+
+
 class MapAlignedSegmentsTest(unittest.TestCase):
     def setUp(self) -> None:
         self.aligner = CTCAligner(AlignmentConfig(), language="en", device="cpu")

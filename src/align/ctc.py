@@ -45,6 +45,12 @@ _OWN_INTERPOLATION = ("nearest", "linear")
 GpuGuard = Callable[[], AbstractContextManager[Any]]
 
 
+def _audio_seconds(audio: Any) -> float | None:
+    """Length of a 16 kHz waveform (array or tensor, samples on the last axis)."""
+    shape = getattr(audio, "shape", None)
+    return shape[-1] / SAMPLE_RATE if shape else None
+
+
 class CTCAligner:
     """Forced alignment with a WhisperX wav2vec2 CTC model."""
 
@@ -156,10 +162,14 @@ class CTCAligner:
             # ``whisperx.align`` returns one entry per sentence: call it per segment
             # so the sentences of each can be put back together.
             aligned_segments = []
+            audio_s = _audio_seconds(audio)
             for segment in wx_segments:
+                window = segment
+                if audio_s is not None and segment["start"] < audio_s < segment["end"]:
+                    window = {**segment, "end": audio_s}
                 with guard():
                     sentences = whisperx.align(
-                        [segment],
+                        [window],
                         align_model,
                         metadata,
                         audio,
@@ -214,6 +224,7 @@ class CTCAligner:
             if clean_characters(segment["text"], dictionary, spaces=spaces)[0]
         ]
         emissions = self._emissions(wx_segments, alignable, model, metadata["type"], audio, guard)
+        audio_s = _audio_seconds(audio)
 
         splitter = self._sentence_splitter()
         aligned: list[dict] = []
@@ -228,7 +239,10 @@ class CTCAligner:
                     dictionary,
                     list(splitter.span_tokenize(text)),
                     start_s=start,
-                    end_s=end,
+                    # The emission covers the audio there is: a segment Whisper ends
+                    # after the audio would have its frames spread over time that
+                    # does not exist, and every word time stretched with them.
+                    end_s=end if audio_s is None else min(end, audio_s),
                     language=language,
                     interpolate_method=self.config.interpolate_method,
                 )

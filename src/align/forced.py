@@ -6,7 +6,8 @@ grouping of the aligned characters into words and sentences. Its grouping builds
 pandas table per segment and filters it once per sentence and once per word, which
 costs tens of milliseconds for a short line and holds the interpreter lock for all of
 it. This module does the same steps on NumPy arrays and plain lists: about a
-millisecond for a short line, with the same times in the result.
+millisecond for a short line. The trellis and the grouping give what WhisperX gives;
+the backtrack differs on purpose (see :func:`backtrack`).
 
 Everything here is CPU work on the emission matrix a caller already has, so the module
 needs neither torch nor WhisperX and is tested without them.
@@ -106,11 +107,21 @@ def build_trellis(emission: np.ndarray, tokens: Sequence[int], blank: int = 0) -
 def backtrack(
     trellis: np.ndarray, emission: np.ndarray, tokens: Sequence[int], blank: int = 0
 ) -> list[tuple[int, int, float]] | None:
-    """The best path as ``(token index, frame, probability)``; ``None`` when there is none."""
-    j = trellis.shape[1] - 1
-    t_start = int(np.argmax(trellis[:, j]))
+    """The best path as ``(token index, frame, probability)``; ``None`` when there is none.
+
+    The path is the best one over all the frames of the window. WhisperX starts at the
+    frame where the score of "every token emitted" is highest instead; that compares
+    paths of different length by their summed log-probability, so a path that stops
+    early is not charged for the frames after it, and the words after a pause get
+    packed in front of the pause. Only the end of the last token is chosen the
+    WhisperX way: where the score after its frame peaks, so that a silence at the end
+    of the window is not counted into the last word.
+    """
+    last = trellis.shape[1] - 1
+    j = last
+    last_frame = 0
     path: list[tuple[int, int, float]] = []
-    for t in range(t_start, 0, -1):
+    for t in range(trellis.shape[0] - 1, 0, -1):
         token = tokens[j - 1]
         stayed = trellis[t - 1, j] + emission[t - 1, blank]
         changed = trellis[t - 1, j - 1] + emission[t - 1, token]
@@ -118,13 +129,16 @@ def backtrack(
         prob = math.exp(float(emission[t - 1, token if moved else blank]))
         path.append((j - 1, t - 1, prob))
         if moved:
+            if j == last:
+                last_frame = t - 1
             j -= 1
             if j == 0:
                 break
     else:
         return None
     path.reverse()
-    return path
+    stop = last_frame + 1 + int(np.argmax(trellis[last_frame + 1 :, last]))
+    return [step for step in path if step[1] < stop]
 
 
 def merge_repeats(path: Sequence[tuple[int, int, float]]) -> list[CharSpan]:

@@ -564,7 +564,9 @@ upload (1 file) → MediaWorkspace → VAD → Whisper (parallel chunks)
 1. **Post-ASR stages**, as requested:
    - **Alignment** refines word timestamps with a WhisperX CTC model for the language. Each
      segment keeps its text and gets the words of all its sentences; its start and end become
-     those of its first and last word.
+     those of its first and last word. The words are placed over the whole stretch Whisper
+     gave the segment (cut at the end of the audio), so a pause inside a line does not pull
+     the words after it forward.
    - **Diarization** runs pyannote on in-memory windows of the 16 kHz WAV. Files longer than
      `SPEAKERS_CHUNK_S` (default 600 s) are diarized in overlapping chunks in parallel
      (`SPEAKERS_PARALLEL_WORKERS`). Speakers are
