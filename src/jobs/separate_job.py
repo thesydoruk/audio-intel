@@ -49,6 +49,11 @@ class SeparationEngine:
         self.providers = dict(providers or {})
         self._pipeline: Any = None
         self._lock = threading.Lock()
+        # The service offers its loaded pyannote pipeline; a job borrows it (and holds
+        # its model group) only when the separation config diarizes with pyannote.
+        backend = self.build_config().get("diarization", {}).get("backend")
+        if backend not in {"pyannote_community1", "pyannote"}:
+            self.providers.pop("diarization", None)
 
     def build_config(self) -> dict[str, Any]:
         from audio_intel.separate.config import load_config

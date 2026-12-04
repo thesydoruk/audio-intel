@@ -34,17 +34,30 @@ separation:
   write_speech_stem: true     # keep _speech_48k.wav (vocals stem) next to the outputs
 
 diarization:
-  backend: pyannote_community1   # pyannote_community1 | pyannote | stub
-  model_id: pyannote/speaker-diarization-community-1
-  # full    - diarize the whole recording in one pass (pyannote clusters globally; best)
+  # nemotron3           - NVIDIA Nemotron-3-Diarization (transformers): frame-level, overlap-aware,
+  #                       no clustering; takes no speaker-count hints; at most 8 speakers a file
+  # pyannote_community1 - pyannote speaker-diarization-community-1 (inside the service: its own
+  #                       loaded pipeline); confuses speakers far more often where speech overlaps
+  # stub                - energy gate, for tests
+  backend: nemotron3
+  model_id: null              # null = the backend's own model
+  # full    - diarize the whole recording in one pass (best)
   # chunked - diarize overlapping chunks and re-link identities with embeddings
   mode: full
-  min_speakers: null
+  min_speakers: null          # the three hints are for pyannote; nemotron3 ignores them
   max_speakers: null
   num_speakers: null
   use_exclusive: false        # community-1 exclusive diarization (no overlapping labels)
   min_segment_duration: 0.2   # drop turns shorter than this (seconds)
   merge_gap: 0.25             # merge same-speaker turns separated by less than this
+  # Labels that are not speakers of their own, merged before anything else (full mode):
+  # a label with less than min_label_seconds of speech in all joins the label whose
+  # voice is nearest, then two labels whose voice profiles (solo frames, below) are at
+  # least merge_similarity alike become one.
+  cleanup:
+    enabled: true
+    min_label_seconds: 2.0
+    merge_similarity: 0.6
 
 chunking:
   # Used by diarization.mode=chunked (and always for the chunked identity tracker)
@@ -66,7 +79,20 @@ embeddings:
   update_min_duration: 1.0
   max_samples_per_speaker: 64
   centroid_method: trimmed_mean  # mean | trimmed_mean | median
-  # Full-file mode: how many clean segments per speaker to embed for the profile
+  # What a speaker's profile is built from (full mode):
+  #   solo_frames - every frame where the diarizer says the speaker talks alone, joined and
+  #                 embedded in pieces. Needs no long clean turn, so it also works where
+  #                 speech overlaps most of the time.
+  #   turns       - whole turns of min_segment_duration or longer that touch no overlap
+  # A speaker with nothing clean gets a profile from their longest turn either way; it is
+  # marked as not clean and does not vote on the choice of source in overlaps.
+  profile_source: solo_frames
+  solo:
+    margin: 0.25              # keep this far (seconds) from any other speaker's turn
+    piece_seconds: 3.0        # embed the joined solo audio in pieces of this length
+    min_piece_seconds: 1.0    # keep a last piece of at least this
+    min_seconds: 0.5          # less solo audio than this in all: no solo profile
+  # turns: how many clean turns per speaker to embed for the profile
   max_profile_segments: 12
 
 tracking:
@@ -90,11 +116,18 @@ overlap:
 
 tse:
   # Target speaker extraction inside overlap regions
-  #   sepformer       - SpeechBrain SepFormer blind separation + pick source by speaker embedding
+  #   mossformer2     - ClearerVoice MossFormer2 blind separation (two speakers) + pick the
+  #                     source by speaker embedding; needs the `clearvoice` package
+  #   sepformer       - SpeechBrain SepFormer, the same scheme with an older separator
   #   adaptive_wiener - lightweight spectral prior mask (no downloads; weak)
   #   wesep           - WeSep adapter (needs a local checkpoint), falls back to adaptive_wiener
-  backend: sepformer
+  backend: mossformer2
+  # Give the separated sources to the two speakers of a region together (the assignment
+  # with the larger summed similarity), so one source never lands on both tracks.
+  joint: true
   sample_rate: 16000
+  mossformer2_model: alibabasglab/MossFormer2_SS_16K
+  mossformer2_checkpoint_dir: null   # a local folder with the checkpoint instead of a download
   sepformer_model: speechbrain/sepformer-whamr16k
   sepformer_sample_rate: 16000
   window_seconds: 8.0

@@ -62,11 +62,20 @@ def build_diarizer(cfg: dict, device: str | None = None) -> Diarizer:
         from audio_intel.separate.models.diarization.pyannote import PyannoteDiarizer
 
         return PyannoteDiarizer(
-            model_id=diar.get("model_id", "pyannote/speaker-diarization-community-1"),
+            model_id=diar.get("model_id") or "pyannote/speaker-diarization-community-1",
             use_exclusive=bool(diar.get("use_exclusive", False)),
             device=device,
             dtype=dtype,
             pipeline_provider=cfg.get("_providers", {}).get("diarization"),
+        )
+    if backend in {"nemotron3", "nemotron"}:
+        from audio_intel.separate.models.diarization.nemotron import (
+            DEFAULT_MODEL_ID,
+            NemotronDiarizer,
+        )
+
+        return NemotronDiarizer(
+            model_id=diar.get("model_id") or DEFAULT_MODEL_ID, device=device, dtype=dtype
         )
     if backend == "stub":
         from audio_intel.separate.models.diarization.stub import StubDiarizer
@@ -146,6 +155,10 @@ def build_tse(
         from audio_intel.separate.models.tse.sepformer import SepFormerTSE
 
         return SepFormerTSE(cfg=tse_cfg, embedder=embedder, device=device, dtype=dtype)
+    if backend in {"mossformer2", "clearvoice_mossformer2_ss_16k"}:
+        from audio_intel.separate.models.tse.mossformer2 import MossFormer2TSE
+
+        return MossFormer2TSE(cfg=tse_cfg, embedder=embedder, device=device, dtype=dtype)
     if backend in {"adaptive_wiener", "wiener"}:
         from audio_intel.separate.models.tse.adaptive_wiener import AdaptiveWienerTSE
 

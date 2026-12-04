@@ -58,6 +58,11 @@ WORKDIR /app
 # imports none of them, so it too is installed without dependencies, followed by
 # the packages that path does import (checked against 0.48.0; einops, soundfile, tqdm,
 # pyyaml and requests are already present).
+# clearvoice (MossFormer2, the separator of overlapped speech) pins numpy < 2 and exact
+# old versions of librosa, soundfile and rotary-embedding-torch; its MossFormer2 code
+# runs with what is here (checked against 0.1.2: every weight loads), so it is installed
+# without dependencies as well. yamlargparse and torchinfo, which it imports, come
+# with the `separate` extra.
 #
 # SLIM=1 removes triton, which only torch.compile loads (~0.5 GB on disk). NCCL
 # looks removable too but libtorch_cuda.so links it directly: torch does not
@@ -79,8 +84,9 @@ RUN python3 -m venv /opt/venv \
         -r /tmp/requirements.txt torchcodec \
     && /opt/venv/bin/pip install --no-cache-dir --no-deps "whisperx==3.7.9" \
     && /opt/venv/bin/pip install --no-cache-dir -c constraints.txt \
-        "nltk>=3.9.1" "pandas>=2.2.3" "transformers>=4.48.0,<5" ctranslate2 \
+        "nltk>=3.9.1" "pandas>=2.2.3" "transformers>=5.18,<6" ctranslate2 \
     && /opt/venv/bin/pip install --no-cache-dir --no-deps "audio-separator>=0.48.0" \
+    && /opt/venv/bin/pip install --no-cache-dir --no-deps "clearvoice==0.1.2" \
     && /opt/venv/bin/pip install --no-cache-dir -c constraints.txt \
         "beartype>=0.18.5,<0.19.0" "rotary-embedding-torch>=0.6.1,<0.7.0" \
         "onnxruntime" "pydub>=0.25" "ml_collections" "resampy>=0.4" "audioread" "six" \

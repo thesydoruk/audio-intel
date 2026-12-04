@@ -35,8 +35,10 @@ if ($env:TORCH_INDEX) {
 Invoke-Pip install -e ".[all,dev]"
 # WhisperX pins pyannote.audio < 4 but its alignment never imports it: install it
 # without dependencies, plus what alignment needs (same as the Dockerfile).
-Invoke-Pip install --no-deps "whisperx==3.7.9"
-Invoke-Pip install "nltk>=3.9.1" "pandas>=2.2.3" "transformers>=4.48.0,<5"
+# ClearerVoice (MossFormer2 for overlapped speech) pins numpy < 2 and exact old
+# versions its MossFormer2 code does not need: without dependencies too.
+Invoke-Pip install --no-deps "whisperx==3.7.9" "clearvoice==0.1.2"
+Invoke-Pip install "nltk>=3.9.1" "pandas>=2.2.3" "transformers>=5.18,<6"
 & $Python -m pre_commit install
 
 if (-not (Test-Path ".env")) {

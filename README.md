@@ -25,11 +25,11 @@ dubbing and per-speaker ASR. It runs through the service as a background job tha
 transcribes every speaker track ([`separate=true`](#post-v1audiotranscriptions-with-separatetrue);
 see [docs/separate/USAGE.md](docs/separate/USAGE.md)).
 
-| Stage (separation) | Technology                         | What you get                                                                         |
-| ------------------ | ---------------------------------- | ------------------------------------------------------------------------------------ |
-| Speech / bed       | BS-RoFormer + gated bed            | Vocals stem + background: the mix where nobody speaks, the instrumental under speech |
-| Speakers           | pyannote community-1 on the vocals | Global speaker turns and overlap regions                                             |
-| Overlaps           | SpeechBrain SepFormer              | Each overlapped speaker extracted to its track                                       |
+| Stage (separation) | Technology                               | What you get                                                                         |
+| ------------------ | ---------------------------------------- | ------------------------------------------------------------------------------------ |
+| Speech / bed       | BS-RoFormer + gated bed                  | Vocals stem + background: the mix where nobody speaks, the instrumental under speech |
+| Speakers           | Nemotron-3 diarization on the vocals     | Speaker turns and overlap regions; no voice samples or cast list needed              |
+| Overlaps           | MossFormer2 + voice profiles of the file | Each overlapped speaker extracted to their own track                                 |
 
 ## Contents
 
@@ -60,8 +60,8 @@ The Docker image and the `cu128` torch index below cover every card from Ampere 
 
 **Disk.** The Docker image is about 6 GB to download (13 GB unpacked). Models are downloaded
 on first use into a cache that survives restarts: Whisper `large-v3` about 3 GB, pyannote a few hundred MB,
-the sound-event model (BEATs) 364 MB, the separation models (BS-RoFormer 640 MB, SepFormer) on the first
-separation job. Each job keeps its input, tracks (24-bit 48 kHz WAVs, so a few hundred MB
+the sound-event model (BEATs) 364 MB, the separation models (BS-RoFormer 640 MB, MossFormer2
+670 MB, Nemotron-3 diarization 400 MB) on the first separation job. Each job keeps its input, tracks (24-bit 48 kHz WAVs, so a few hundred MB
 per hour of audio) and stage cache in `JOBS_DIR` until `JOBS_RESULT_TTL_H` expires.
 
 ## Install
@@ -83,10 +83,10 @@ docker run -d --name audio-intel --gpus all --restart unless-stopped \
   -v audio-intel-jobs:/var/lib/jobs \
   -e HF_HOME=/var/lib/whisper -e TORCH_HOME=/var/lib/whisper/torch \
   -e JOBS_DIR=/var/lib/jobs \
-  ghcr.io/thesydoruk/audio-intel:3.1.0
+  ghcr.io/thesydoruk/audio-intel:3.2.0
 ```
 
-The named volumes keep downloaded models (Whisper, pyannote, BEATs, BS-RoFormer) and separation
+The named volumes keep downloaded models (Whisper, pyannote, BEATs, the separation models) and separation
 jobs across restarts and upgrades. On the first start
 the container downloads Whisper before it answers, so give it a few minutes, then check:
 
@@ -95,7 +95,7 @@ curl http://localhost:8080/health
 ```
 
 ```json
-{"status": "ok", "version": "3.1.0", "model": "large-v3", "diarization_enabled": false,
+{"status": "ok", "version": "3.2.0", "model": "large-v3", "diarization_enabled": false,
  "speaker_embedding_model": null, "alignment_enabled": false}
 ```
 
@@ -213,10 +213,11 @@ takes a few extra seconds. If the token cannot fetch them, the request still ret
 transcript, only without `speaker_id`, and the log says why. Every later `diarize=true`
 request retries the load, so once the terms are accepted no restart is needed.
 
-Separation jobs (`separate=true`) need `HF_TOKEN` too, since they diarize with the same gated
-model. With `SPEAKERS_ENABLED=1` a job borrows the service's loaded pyannote pipeline and
-embedding model, and the job's `speakers` roster gets embeddings. With `SPEAKERS_ENABLED=0` the
-job loads its own pyannote copies, and the roster has no `embedding`.
+Separation jobs (`separate=true`) need `HF_TOKEN` too: their diarization model (Nemotron-3) is
+not gated, but the voice profiles that keep speakers apart come from the embedding model of
+the same gated pyannote repository. With `SPEAKERS_ENABLED=1` a job borrows the service's
+loaded embedding model, and the job's `speakers` roster gets embeddings. With
+`SPEAKERS_ENABLED=0` the job loads its own copy, and the roster has no `embedding`.
 
 ## Uninstall
 
@@ -225,7 +226,7 @@ delete the downloaded models:
 
 ```bash
 docker rm -f audio-intel
-docker rmi ghcr.io/thesydoruk/audio-intel:3.1.0
+docker rmi ghcr.io/thesydoruk/audio-intel:3.2.0
 docker volume rm audio-intel-models audio-intel-jobs   # models and jobs (optional)
 ```
 
@@ -599,11 +600,13 @@ separate=true → JOBS_DIR/<id>/ → batch lane (BATCH_CONCURRENT_JOBS)
 
 1. **Separate.** The pipeline from [docs/separate/USAGE.md](docs/separate/USAGE.md) runs on the
    upload: BS-RoFormer splits speech from the bed (the background keeps the original mix
-   wherever nobody speaks and takes the instrumental stem only under speech), pyannote
-   diarizes the vocals stem, SepFormer
-   handles overlaps, and each speaker gets a full-length 48 kHz track. It borrows the
-   service's pyannote pipeline (and, with `SEPARATE_EMBEDDINGS=wespeaker`, its embedding
-   model), so only RoFormer and SepFormer are extra; they form the `separation` model group.
+   wherever nobody speaks and takes the instrumental stem only under speech), Nemotron-3
+   diarizes the vocals stem, every speaker gets a voice profile from the stretches of the
+   file where they talk alone, MossFormer2 splits overlapped speech and the profiles decide
+   which voice goes to which track, and each speaker gets a full-length 48 kHz track. No
+   voice samples and no cast list are needed. With `SEPARATE_EMBEDDINGS=wespeaker` the job
+   borrows the service's embedding model, so RoFormer, Nemotron-3 and MossFormer2 are the
+   extra models; they form the `separation` model group.
 1. **Transcribe each track** with the same Whisper as interactive requests. The speaker is
    known before decoding, and with the music gone the hallucination filter has less to do.
 1. **Embed** each speaker from their own track, in the same space as `/v1/speakers/embed`.
@@ -614,21 +617,23 @@ card first at each stage boundary. A job's stage cache lives in `JOBS_DIR/cache`
 
 ## Troubleshooting
 
-| Symptom                                                                                          | Cause and fix                                                                                                                                                                     |
-| ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/health` does not answer for minutes after the first start                                      | Whisper is downloading (about 3 GB for `large-v3`). Follow `docker logs -f audio-intel`; the cache volume makes later starts fast.                                                |
-| `whisper.device is 'cuda' but no CUDA GPU is available`                                          | The container has no GPU: add `--gpus all` and install the NVIDIA Container Toolkit, or switch to [CPU-only](#cpu-only). Locally, `torch` may be a CPU build (see `TORCH_INDEX`). |
-| No `speaker_id` / `speakers` in the response                                                     | Needs both `SPEAKERS_ENABLED=1` on the server and `diarize=true` in the request. If both are set, look for `Speaker diarization` errors in the logs (next row).                   |
-| Log: `Speaker diarization models failed to load` with `GatedRepoError 403` or `accept its terms` | The account behind `HF_TOKEN` has not accepted the model's conditions. Accept them on the model page; the next `diarize=true` request loads the models, no restart needed.        |
-| `Could not load libtorchcodec` (local install)                                                   | pyannote 4 decodes audio through torchcodec, which needs FFmpeg 4–7 shared libraries. Install your distribution's ffmpeg libraries, or use the Docker image, which has them.      |
-| `CUDA out of memory`                                                                             | Too many model copies: lower `ASR_PARALLEL_WORKERS`, `MAX_CONCURRENT_REQUESTS`, `SPEAKERS_*_WORKERS`, or use `ASR_MODEL=large-v3-turbo`.                                          |
-| The first `diarize` / `sound_events` request is slower than the rest                             | Expected: those models load on first use.                                                                                                                                         |
-| `bind: address already in use`                                                                   | Port 8080 is taken: map another one (`-p 9090:8080`, or `AUDIO_INTEL_PORT` in `.env`).                                                                                            |
-| `separate=true` or `/v1/jobs` answers `404` `SEPARATE_ENABLED=0: no job lane`                    | The job lane is off: set `SEPARATE_ENABLED=1` and restart.                                                                                                                        |
-| Job `failed` with `Failed to load pyannote/speaker-diarization-community-1`                      | Separation diarizes with the gated pyannote model: set `HF_TOKEN` and accept the model's conditions.                                                                              |
-| Job `failed` with `server restarted before the job finished`                                     | Jobs are not resumed after a restart; submit the file again.                                                                                                                      |
-| Job result has `speakers` without `embedding`                                                    | `SPEAKERS_ENABLED=0`: the roster embeddings come from the service's speaker model. Enable it (with `HF_TOKEN`).                                                                   |
-| The first separation job is slow to start                                                        | BS-RoFormer (640 MB) and SepFormer download and load on first use (the `separation` model group).                                                                                 |
+| Symptom                                                                                          | Cause and fix                                                                                                                                                                        |
+| ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `/health` does not answer for minutes after the first start                                      | Whisper is downloading (about 3 GB for `large-v3`). Follow `docker logs -f audio-intel`; the cache volume makes later starts fast.                                                   |
+| `whisper.device is 'cuda' but no CUDA GPU is available`                                          | The container has no GPU: add `--gpus all` and install the NVIDIA Container Toolkit, or switch to [CPU-only](#cpu-only). Locally, `torch` may be a CPU build (see `TORCH_INDEX`).    |
+| No `speaker_id` / `speakers` in the response                                                     | Needs both `SPEAKERS_ENABLED=1` on the server and `diarize=true` in the request. If both are set, look for `Speaker diarization` errors in the logs (next row).                      |
+| Log: `Speaker diarization models failed to load` with `GatedRepoError 403` or `accept its terms` | The account behind `HF_TOKEN` has not accepted the model's conditions. Accept them on the model page; the next `diarize=true` request loads the models, no restart needed.           |
+| `Could not load libtorchcodec` (local install)                                                   | pyannote 4 decodes audio through torchcodec, which needs FFmpeg 4–7 shared libraries. Install your distribution's ffmpeg libraries, or use the Docker image, which has them.         |
+| `CUDA out of memory`                                                                             | Too many model copies: lower `ASR_PARALLEL_WORKERS`, `MAX_CONCURRENT_REQUESTS`, `SPEAKERS_*_WORKERS`, or use `ASR_MODEL=large-v3-turbo`.                                             |
+| The first `diarize` / `sound_events` request is slower than the rest                             | Expected: those models load on first use.                                                                                                                                            |
+| `bind: address already in use`                                                                   | Port 8080 is taken: map another one (`-p 9090:8080`, or `AUDIO_INTEL_PORT` in `.env`).                                                                                               |
+| `separate=true` or `/v1/jobs` answers `404` `SEPARATE_ENABLED=0: no job lane`                    | The job lane is off: set `SEPARATE_ENABLED=1` and restart.                                                                                                                           |
+| Job `failed` with `Failed to load pyannote/speaker-diarization-community-1`                      | Separation takes its voice profiles (and, with `diarization.backend: pyannote_community1`, its diarization) from the gated pyannote model: set `HF_TOKEN` and accept its conditions. |
+| Job `failed` with `Failed to load nvidia/Nemotron-3-Diarization`                                 | Local install with `transformers` older than 5.18: `pip install "transformers>=5.18,<6"` (the image has it), or set `diarization.backend: pyannote_community1` in `SEPARATE_CONFIG`. |
+| Log: `mossformer2 TSE unavailable … falling back to adaptive Wiener`                             | Local install without ClearerVoice: `pip install --no-deps clearvoice==0.1.2` (the image has it). Until then overlapped speech is only attenuated, not separated.                    |
+| Job `failed` with `server restarted before the job finished`                                     | Jobs are not resumed after a restart; submit the file again.                                                                                                                         |
+| Job result has `speakers` without `embedding`                                                    | `SPEAKERS_ENABLED=0`: the roster embeddings come from the service's speaker model. Enable it (with `HF_TOKEN`).                                                                      |
+| The first separation job is slow to start                                                        | BS-RoFormer (640 MB), MossFormer2 (670 MB) and Nemotron-3 (400 MB) download and load on first use (the `separation` model group).                                                    |
 
 ## Project layout
 
@@ -655,13 +660,15 @@ scripts/                     # setup / run / uninstall, smoke checks, eval scrip
 pip install -e .              # core: faster-whisper, decode
 pip install -e ".[server]"    # + FastAPI, pyannote, torchaudio (BEATs)
 pip install -e ".[vad]"       # + silero-vad
-pip install -e ".[separate]"  # + audio-separator (BS-RoFormer), SpeechBrain (SepFormer, ECAPA)
-pip install -e ".[clearvoice]" # + ClearerVoice enhancement / super-resolution (optional)
+pip install -e ".[separate]"  # + audio-separator (BS-RoFormer), transformers (Nemotron-3), SpeechBrain
 pip install -e ".[all]"       # server + vad + separate
 pip install -e ".[dev]"       # pytest, ruff, pre-commit, separate-core (stub backends)
-# WhisperX pins pyannote.audio < 4 but its alignment never imports it, so it is installed
-# without deps (scripts/setup.* and the Dockerfile do this for you):
-pip install --no-deps whisperx==3.7.9 && pip install nltk pandas "transformers<5"
+# WhisperX pins pyannote.audio < 4 but its alignment never imports it, and ClearerVoice
+# (MossFormer2 for overlapped speech) pins numpy < 2 and old exact versions its MossFormer2
+# code does not need, so both are installed without deps (scripts/setup.* and the Dockerfile
+# do this for you):
+pip install --no-deps whisperx==3.7.9 clearvoice==0.1.2
+pip install nltk pandas "transformers>=5.18,<6"
 ```
 
 `pyproject.toml` is the only dependency list; the Dockerfile installs from it too.
@@ -743,7 +750,7 @@ inference code is vendored in `src/events/beats/` with those notices; its checkp
 `BEATs_strong_1.pt` is downloaded from the PretrainedSED release on first use, and that
 release states no licence of its own for the checkpoint.
 Whisper, Silero VAD, WhisperX align models, the sound-event checkpoint, and the separation
-models (BS-RoFormer through audio-separator, SpeechBrain SepFormer / ECAPA, optional
-ClearerVoice) are downloaded
+models (BS-RoFormer through audio-separator, NVIDIA Nemotron-3 diarization, ClearerVoice
+MossFormer2, SpeechBrain SepFormer / ECAPA) are downloaded
 separately and are not redistributed in this repository; see
 [docs/separate/MODEL_SELECTION.md](docs/separate/MODEL_SELECTION.md#licenses).

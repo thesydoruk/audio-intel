@@ -49,6 +49,7 @@ class WeSepTSE(TargetSpeakerExtractor):
         sample_rate: int,
         *,
         target_embedding: np.ndarray | None = None,
+        competing_embedding: np.ndarray | None = None,
         reference_audio: np.ndarray | None = None,
         reference_sample_rate: int | None = None,
     ) -> np.ndarray:

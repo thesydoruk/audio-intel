@@ -7,6 +7,9 @@ who speaks when on the same timeline. Every file has exactly the length of the m
 tracks drop into a DAW or a dubbing pipeline as they are: run ASR per speaker track, replace it
 with the dub, keep the background bed.
 
+Nothing but the recording is needed: no voice samples and no cast list. The speakers, their
+voice profiles and the split of overlapped speech all come from the file itself.
+
 Separation runs inside the service as a background job: send the file to
 `POST /v1/audio/transcriptions` with `separate=true`, and the job separates the recording,
 then runs Whisper on every speaker track (see
@@ -16,10 +19,11 @@ There is no standalone command-line entry point.
 ## Quick start
 
 ```bash
-# the service, with the job lane on (SEPARATE_ENABLED=1 is the default) and HF_TOKEN for pyannote
+# the service, with the job lane on (SEPARATE_ENABLED=1 is the default) and HF_TOKEN for the
+# gated pyannote repository the voice-profile model comes from
 docker run --rm --gpus all -p 8080:8080 -e HF_TOKEN=hf_xxx \
   -v audio-intel-models:/var/lib/whisper -v audio-intel-jobs:/var/lib/jobs \
-  ghcr.io/thesydoruk/audio-intel:3.1.0
+  ghcr.io/thesydoruk/audio-intel:3.2.0
 
 curl -F "file=@recording.mp4" -F separate=true http://localhost:8080/v1/audio/transcriptions
 #   → 202 {"id": "<id>", "status": "queued", "url": "/v1/jobs/<id>"}
@@ -32,8 +36,8 @@ Result: `speaker_00_48k.wav …`, `background_48k.wav`, `_speech_48k.wav`, `diar
 `metadata.json` under `JOBS_DIR/<id>/out/`, served by `GET /v1/jobs/<id>/files/<name>`. All
 WAVs have identical length.
 
-The models volume keeps the pyannote, SpeechBrain and BS-RoFormer downloads between runs
-(`HF_HOME`, `TORCH_HOME` and `AUDIO_SEPARATOR_MODEL_DIR` all point into `/var/lib/whisper`).
+The models volume keeps the downloads (BS-RoFormer, Nemotron-3, MossFormer2, pyannote) between
+runs (`HF_HOME`, `TORCH_HOME` and `AUDIO_SEPARATOR_MODEL_DIR` all point into `/var/lib/whisper`).
 
 For local development, `pip install -e ".[separate]"` adds the model backends on top of the
 service dependencies (see [DEVELOPMENT.md](DEVELOPMENT.md#optional-dependencies)).
@@ -50,26 +54,53 @@ input (any audio/video ffmpeg can read)
 BS-RoFormer (audio-separator)  ──► Vocals stem ──► gate ──►  background_48k.wav
         |  Vocals stem                                      (master where nobody speaks,
         v                                                    Instrumental stem under speech)
-pyannote speaker-diarization-community-1 (whole file, global speaker labels)
+Nemotron-3 diarization (whole file: who talks in every 10 ms frame, overlaps included)
         |
+        +──► label cleanup: a label with under 2 s of speech, or two labels with one voice,
+        |    are merged
         +──► overlap regions (>= 2 speakers active at once)
-        +──► speaker profiles: embeddings + enrollment clip per speaker
+        +──► voice profile per speaker, from the frames where they talk alone
         |
         v
 per-speaker assembly
    single-speaker turns  → speech stem, cut & crossfaded         (48 kHz native)
-   overlapped turns      → SepFormer blind separation at 16 kHz,
-                           pick the source matching the speaker,
+   overlapped turns      → MossFormer2 blind separation at 16 kHz,
+                           the two sources given to the two speakers by their profiles,
                            16 → 48 kHz
         |
         v
 speaker_00_48k.wav, speaker_01_48k.wav, …  +  metadata.json, diarization.rttm
 ```
 
-Diarizing the *vocals stem* instead of the raw mix makes pyannote far more robust to music, and
-BS-RoFormer is the strongest open vocals separator available. Blind fixed-N separation is used
-only inside short overlap regions, where it is the right tool; the global speaker identity
-always comes from pyannote's clustering plus embeddings.
+Diarizing the *vocals stem* instead of the raw mix makes the diarizer far more robust to music,
+and BS-RoFormer is the strongest open vocals separator available. Blind fixed-N separation is
+used only inside short overlap regions, where it is the right tool; who is who over the whole
+file comes from the diarizer and the voice profiles.
+
+### Speakers and their voice profiles
+
+The pipeline has to know each speaker's voice to decide which of the two separated sources of
+an overlap is theirs. It learns the voices from the recording itself
+(`audio_intel.separate.pipeline.speakers`):
+
+- **Labels.** The diarizer labels every frame. Labels that are not speakers of their own are
+  merged first (`diarization.cleanup`): a label with less than `min_label_seconds` (2 s) of
+  speech in all joins the label whose voice is nearest, then two labels whose profiles are at
+  least `merge_similarity` (0.6) alike become one. `metadata.json` lists what was merged
+  under `extra.label_merges`, by the diarizer's own label names (the tracks are numbered
+  by speech time afterwards).
+- **Profiles.** A speaker's profile is the mean embedding of the audio where they talk
+  **alone**: every frame the diarizer gives to them and to nobody else within
+  `embeddings.solo.margin` (0.25 s), joined and embedded in 3 s pieces. A whole turn is not
+  used as it is, because a turn that touches an overlap holds two voices and a profile
+  averaged from it is close to both separated sources. A speaker who is never alone gets a
+  profile from their longest turn; it is marked as not clean (`extra.profiles` in
+  `metadata.json` says where each profile came from) and the other speaker's profile decides.
+- Profiles belong to one recording. Nothing is carried over to the next job.
+
+Limits worth knowing: Nemotron-3 follows at most **8 speakers** in a file; two speakers with
+very similar voices can end up under one label (and so on one track); a voice that changes a
+lot within the file (shouting, a filter, heavy music under it) can be split in two.
 
 ### The background bed
 
@@ -110,35 +141,54 @@ stitching:
 
 Keys worth knowing:
 
-| Key                                        | Meaning                                                                                                             |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
-| `audio.master_channels`                    | `keep` (default, at most 2) / `mono` / `stereo`: layout of the master and so of `background_48k.wav`                |
-| `separation.backend`                       | `roformer` (default; the only model) / `residual` (background = master − Σ speaker tracks) / `none` (no background) |
-| `separation.model`                         | audio-separator checkpoint name; default `model_bs_roformer_ep_317_sdr_12.9755.ckpt`                                |
-| `separation.overlap`, `batch_size`         | RoFormer inference windows (`null` = model defaults, 4 and 1)                                                       |
-| `separation.bed.*`                         | the gate above: `threshold_db`, `hold_ms`, `fade_ms`                                                                |
-| `separation.write_speech_stem`             | keep `_speech_48k.wav` (the vocals stem) among the outputs                                                          |
-| `diarization.num_speakers` / `min` / `max` | constrain pyannote when the cast is known                                                                           |
-| `diarization.mode`                         | `full` = one global pyannote pass (default); `chunked` = 45 s chunks + identity re-linking                          |
-| `tse.backend`                              | `sepformer` (default) / `adaptive_wiener` / `wesep` / `stub`; `pipeline.run_tse: false` leaves overlaps mixed       |
-| `enhancement.enabled`                      | ClearerVoice enhancement (needs `pip install -e ".[clearvoice]"`); off by default                                   |
-| `stitching.segment_pad_ms`                 | padding around every diarized turn before it is cut                                                                 |
-| `pipeline.run_*`, `pipeline.force`         | skip stages / ignore the stage cache                                                                                |
+| Key                                        | Meaning                                                                                                                       |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
+| `audio.master_channels`                    | `keep` (default, at most 2) / `mono` / `stereo`: layout of the master and so of `background_48k.wav`                          |
+| `separation.backend`                       | `roformer` (default; the only model) / `residual` (background = master − Σ speaker tracks) / `none` (no background)           |
+| `separation.model`                         | audio-separator checkpoint name; default `model_bs_roformer_ep_317_sdr_12.9755.ckpt`                                          |
+| `separation.overlap`, `batch_size`         | RoFormer inference windows (`null` = model defaults, 4 and 1)                                                                 |
+| `separation.bed.*`                         | the gate above: `threshold_db`, `hold_ms`, `fade_ms`                                                                          |
+| `separation.write_speech_stem`             | keep `_speech_48k.wav` (the vocals stem) among the outputs                                                                    |
+| `diarization.backend`                      | `nemotron3` (default) / `pyannote_community1` (the previous default; borrows the service's loaded pipeline)                   |
+| `diarization.cleanup.*`                    | merging of labels that are not speakers of their own: `enabled`, `min_label_seconds`, `merge_similarity`                      |
+| `diarization.num_speakers` / `min` / `max` | constrain pyannote when the cast is known; Nemotron-3 takes no such hints and ignores them                                    |
+| `diarization.mode`                         | `full` = one pass over the whole file (default); `chunked` = 45 s chunks + identity re-linking                                |
+| `embeddings.profile_source`                | `solo_frames` (default: profiles from the frames where a speaker talks alone) / `turns` (whole clean turns)                   |
+| `tse.backend`                              | `mossformer2` (default) / `sepformer` / `adaptive_wiener` / `wesep` / `stub`; `pipeline.run_tse: false` leaves overlaps mixed |
+| `tse.joint`                                | give the two sources of an overlap to its two speakers together (default) instead of each picking alone                       |
+| `enhancement.enabled`                      | ClearerVoice enhancement; off by default                                                                                      |
+| `stitching.segment_pad_ms`                 | padding around every diarized turn before it is cut                                                                           |
+| `pipeline.run_*`, `pipeline.force`         | skip stages / ignore the stage cache                                                                                          |
 
 Anything other than `roformer`, `residual` or `none` as `separation.backend` (a leftover
 `demucs`, say) fails the job at once: there is one separator, no fallback.
 
 ### Overlap handling
 
-Where two or more people talk at once, the speech stem is split with SpeechBrain SepFormer
-(`sepformer-whamr16k`, 16 kHz) and the source whose embedding is closest to the speaker's profile is
-kept. That audio is band-limited to 8 kHz (soxr upsampling by default; ClearerVoice super-resolution if
-installed and `super_resolution.backend: clearvoice_mossformer2_sr_48k`). Overlaps are usually a small
+Where two or more people talk at once, the speech stem is split into two sources with
+ClearerVoice MossFormer2 (`MossFormer2_SS_16K`, 16 kHz), in windows of 8 s. Each source is
+embedded and the two are given to the two speakers of the region **together**: the assignment
+with the larger summed similarity to their profiles wins (`tse.joint`). Picked separately,
+both speakers tend to take the same source (the louder voice), which then sounds on both
+tracks while the other voice is lost.
+
+A separator returns its sources at a level of its own (MossFormer2 some 35 dB over its input,
+SepFormer each source at a scale and polarity of its own), so every source is first fitted
+back to the region it came from: the gains that make the sources add up to the mixture. A
+voice then has in an overlap the level it has in the recording, not the level of a peak limit.
+
+That audio is band-limited to 8 kHz (soxr upsampling by default; ClearerVoice super-resolution
+with `super_resolution.backend: clearvoice_mossformer2_sr_48k`). Overlaps are usually a small
 fraction of a conversation, so the rest of each track stays native 48 kHz.
 
-`adaptive_wiener` is a dependency-free fallback that only attenuates the other speaker;
-`pipeline.run_tse: false` leaves the overlap as-is on both tracks (often preferable for dubbing
-when overlaps are short).
+MossFormer2 separates two voices. Where three people talk at once, each speaker's source is
+still chosen against the one who talks most in that region, and the third voice stays in one
+of the two sources.
+
+`sepformer` is the previous separator (SpeechBrain `sepformer-whamr16k`), kept for comparison;
+`adaptive_wiener` is a dependency-free fallback that only attenuates the other speaker, and
+what `mossformer2` falls back to, with a warning, when ClearerVoice is not installed;
+`pipeline.run_tse: false` leaves the overlap as-is on both tracks.
 
 ### Speaker embeddings
 
@@ -148,9 +198,9 @@ for) or `wespeaker` (pyannote community-1, 256-d: the space the transcription se
 roster uses, so a track's profile compares directly with the voices the service has stored).
 
 The service sets `wespeaker` through `SEPARATE_EMBEDDINGS` (its default): it already holds that
-model for its roster and lends it to the pipeline, so a job loads nothing extra. On six 2–3
-speaker interviews both backends gave the same diarization, overlap decisions and tracks; see
-[MODEL_SELECTION.md](MODEL_SELECTION.md).
+model for its roster and lends it to the pipeline, so a job loads nothing extra. The numbers
+in [MODEL_SELECTION.md](MODEL_SELECTION.md) for overlapped speech were measured with
+`wespeaker`.
 
 ## Outputs
 
@@ -204,11 +254,15 @@ Defaults assume one **RTX 5090** (32 GB VRAM):
 
 - inside the service the separation models are the `separation` model group, unloaded by
   `UNLOAD_IDLE_MODELS` like the others (`device.unload_idle_models` in the YAML is ignored there)
-- a 479 s three-speaker interview through `separate=true` (with `wespeaker`): 65 s, 12.1 GB
-  peak VRAM
+- a 479 s three-speaker interview through `separate=true` (with `wespeaker`, measured with
+  the 3.1 models: pyannote and SepFormer): 65 s, 12.1 GB peak VRAM
 - BS-RoFormer on a 165 s 48 kHz stereo file: 23–25 s, 1.6 GB allocated / 2.9 GB reserved at
-  peak; the checkpoint (640 MB) downloads on the first job. pyannote community-1 on an hour:
-  about 1–2 min; SepFormer only runs on overlap regions
+  peak; the checkpoint (640 MB) downloads on the first job
+- the pipeline without ASR on 2–4 speaker dialogues of 1.5–2.5 min: 10.9 s per minute of
+  audio, of which BS-RoFormer 9.3 s, Nemotron-3 0.1 s, the voice profiles 0.15 s, and the
+  tracks with MossFormer2 on the overlap regions 1.25 s (0.6 s with SepFormer); 2.6 GB of
+  torch memory at peak. Nemotron-3 takes an hour of audio in one call (2.6 s, 0.8 GB)
+- the weights: Nemotron-3 400 MB, MossFormer2 670 MB, downloaded on the first job
 - RAM: the 16 kHz speech stem is held in memory (about 230 MB per hour); the master is streamed
 
 CPU works for everything but is 20–50x slower.

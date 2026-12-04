@@ -31,6 +31,7 @@ from audio_intel.separate.models.registry import (
     build_tse,
 )
 from audio_intel.separate.pipeline.metadata import build_summaries, write_metadata, write_rttm
+from audio_intel.separate.pipeline.speakers import clean_labels, other_speaker, solo_vectors
 from audio_intel.separate.report.html_report import write_html_report
 from audio_intel.separate.stitching.stitcher import TrackStitcher
 from audio_intel.separate.tracking.assigner import GlobalSpeakerTracker, LocalSpeakerStats
@@ -172,6 +173,14 @@ def _slice_16k(audio16: np.ndarray, sr: int, span: TimeSpan) -> np.ndarray:
     return audio16[a:b]
 
 
+def _voice(bank: SpeakerProfileBank, speaker: str) -> tuple[np.ndarray | None, bool]:
+    """A speaker's profile vector and whether it was built from that speaker alone."""
+    profile = bank.profiles.get(speaker)
+    if profile is None or not profile.samples:
+        return None, True
+    return bank.centroid(speaker), profile.clean
+
+
 # ------------------------------------------------------------------------ pipeline
 class SpeakerExtractPipeline:
     """Recording -> per-speaker 48 kHz tracks + background track, all sample-aligned."""
@@ -185,8 +194,6 @@ class SpeakerExtractPipeline:
         self.cache = CacheStore(
             cache_root, enabled=bool(self.cfg.get("cache", {}).get("enabled", True))
         )
-        self.bank = SpeakerProfileBank(self.cfg.get("embeddings", {}))
-        self.tracker = GlobalSpeakerTracker(self.bank, self.cfg.get("tracking", {}))
         # Inside the transcription service this is its GPU-token guard; alone, a no-op.
         self._gpu = (self.cfg.get("_providers") or {}).get("gpu_guard") or nullcontext
 
@@ -284,9 +291,16 @@ class SpeakerExtractPipeline:
         resume = bool(pipe.get("resume", True)) and not force
         stop_after = pipe.get("stop_after")
 
+        # Voice profiles belong to one recording. The pipeline object serves many (the
+        # service keeps one for all its jobs, several of them at once), so the bank lives
+        # in this call: a profile left over from an earlier file would be averaged into
+        # this file's speaker of the same name and the choice of source in overlaps
+        # would go to chance.
+        bank = SpeakerProfileBank(cfg.get("embeddings", {}))
+        input_name = input_path.stem
+
         # 1) Master ------------------------------------------------------------
         log_cb("Materializing 48 kHz master WAV")
-        self._input_name = input_path.stem
         master_path = output_dir / "_master_48k.wav"
         if force or not master_path.exists():
             info = materialize_master_wav(
@@ -334,6 +348,7 @@ class SpeakerExtractPipeline:
                 {},
                 {},
                 stitcher=None,
+                input_name=input_name,
             )
 
         # 3) Diarization (global labels) -----------------------------------------
@@ -345,10 +360,11 @@ class SpeakerExtractPipeline:
 
         if mode == "chunked":
             segments = self._diarize_chunked(
-                speech16, proc_sr, duration, src_hash, resume, log_cb, extra
+                speech16, proc_sr, duration, src_hash, resume, log_cb, extra, bank
             )
         else:
             segments = self._diarize_full(speech16, proc_sr, src_hash, resume, log_cb)
+            segments = self._clean_labels(speech16, proc_sr, segments, log_cb, extra)
         segments = merge_segments(
             segments,
             min_duration=float(diar_cfg.get("min_segment_duration", 0.0)),
@@ -371,6 +387,7 @@ class SpeakerExtractPipeline:
                 {},
                 extra,
                 stitcher=None,
+                input_name=input_name,
             )
 
         # 4) Overlaps --------------------------------------------------------------
@@ -397,15 +414,16 @@ class SpeakerExtractPipeline:
                 {},
                 extra,
                 stitcher=None,
+                input_name=input_name,
             )
 
         # 5) Speaker profiles (embeddings + enrollment) ---------------------------------
         run_tse = bool(pipe.get("run_tse", True)) and bool(overlaps)
         if run_tse or pipe.get("run_embeddings", True):
-            self._build_profiles(speech16, proc_sr, segments, overlaps, log_cb)
+            self._build_profiles(speech16, proc_sr, segments, overlaps, log_cb, bank, extra)
         for sid in speakers:
-            if sid not in self.bank.profiles:
-                self.bank.profiles[sid] = SpeakerProfile(speaker_id=sid)
+            if sid not in bank.profiles:
+                bank.profiles[sid] = SpeakerProfile(speaker_id=sid)
 
         # 6) Extraction --------------------------------------------------------------
         stitch_cfg = cfg.get("stitching", {})
@@ -425,6 +443,7 @@ class SpeakerExtractPipeline:
             segments,
             overlaps,
             stitcher,
+            bank,
             run_tse=run_tse,
             log_cb=log_cb,
         )
@@ -442,6 +461,7 @@ class SpeakerExtractPipeline:
             {},
             extra,
             stitcher=stitcher,
+            input_name=input_name,
         )
         log_cb("Done")
         return result
@@ -549,9 +569,11 @@ class SpeakerExtractPipeline:
         resume: bool,
         log_cb: ProgressCb,
         extra: dict[str, Any],
+        bank: SpeakerProfileBank,
     ) -> list[DiarizationSegment]:
         """Chunked diarization with cross-chunk identity tracking (for extreme lengths)."""
         cfg = self.cfg
+        tracker = GlobalSpeakerTracker(bank, cfg.get("tracking", {}))
         diar_cfg = cfg.get("diarization", {})
         chunk_cfg = cfg.get("chunking", {})
         emb_cfg = cfg.get("embeddings", {})
@@ -656,7 +678,7 @@ class SpeakerExtractPipeline:
                 a, b = max(prev_span.start, chunk.span.start), min(prev_span.end, chunk.span.end)
                 if b > a:
                     overlap_prev = TimeSpan(a, b)
-            assignments = self.tracker.assign_chunk(
+            assignments = tracker.assign_chunk(
                 local_stats, chunk_span=chunk.span, overlap_with_prev=overlap_prev
             )
             local_to_global = {a.local_id: a for a in assignments}
@@ -675,7 +697,7 @@ class SpeakerExtractPipeline:
                     continue
                 clip, span = best_clip[loc.local_id]
                 clip = clip[: int(enroll_max * sr)]
-                self.bank.maybe_update(
+                bank.maybe_update(
                     a.global_id,
                     EmbeddingSample(
                         a.global_id, loc.embedding, span, loc.quality, snr_db=estimate_snr_db(clip)
@@ -716,6 +738,50 @@ class SpeakerExtractPipeline:
             out.append(DiarizationSegment(seg.local_speaker, clipped, seg.confidence))
         return out
 
+    def _embed_fn(self, emb: Any, sr: int) -> Callable[[np.ndarray], np.ndarray]:
+        def embed(clip: np.ndarray) -> np.ndarray:
+            with self._gpu():
+                return emb.embed(clip, sr)
+
+        return embed
+
+    def _solo_settings(self) -> dict[str, float]:
+        solo = self.cfg.get("embeddings", {}).get("solo") or {}
+        return {
+            "margin_s": float(solo.get("margin", 0.25)),
+            "piece_s": float(solo.get("piece_seconds", 3.0)),
+            "min_piece_s": float(solo.get("min_piece_seconds", 1.0)),
+            "min_total_s": float(solo.get("min_seconds", 0.5)),
+        }
+
+    def _clean_labels(
+        self,
+        speech16: np.ndarray,
+        sr: int,
+        segments: list[DiarizationSegment],
+        log_cb: ProgressCb,
+        extra: dict[str, Any],
+    ) -> list[DiarizationSegment]:
+        """Merge the diarizer's labels that are not speakers of their own."""
+        clean_cfg = self.cfg.get("diarization", {}).get("cleanup") or {}
+        if not clean_cfg.get("enabled", False) or len({s.local_speaker for s in segments}) < 2:
+            return segments
+        emb = self.embedder()
+        emb.ensure_loaded()
+        cleaned, merges = clean_labels(
+            speech16,
+            sr,
+            segments,
+            self._embed_fn(emb, sr),
+            min_label_s=float(clean_cfg.get("min_label_seconds", 2.0)),
+            merge_similarity=float(clean_cfg.get("merge_similarity", 0.6)),
+            **self._solo_settings(),
+        )
+        if merges:
+            extra["label_merges"] = merges
+            log_cb(f"Diarization: {len(merges)} label(s) merged into another speaker")
+        return cleaned
+
     def _build_profiles(
         self,
         speech16: np.ndarray,
@@ -723,53 +789,103 @@ class SpeakerExtractPipeline:
         segments: list[DiarizationSegment],
         overlaps: list[OverlapRegion],
         log_cb: ProgressCb,
+        bank: SpeakerProfileBank,
+        extra: dict[str, Any],
     ) -> None:
-        """Embed the cleanest turns of every speaker and pick an enrollment clip for TSE."""
+        """A voice profile per speaker, and an enrollment clip for the extractors that want one.
+
+        ``embeddings.profile_source: solo_frames`` builds the profile from every
+        frame where the speaker talks alone; ``turns`` from whole turns that touch
+        no overlap. Either way a speaker with nothing clean gets a profile from
+        their longest turn, marked as not clean: it may hold another voice.
+        """
         emb_cfg = self.cfg.get("embeddings", {})
         tse_cfg = self.cfg.get("tse", {})
         max_segs = int(emb_cfg.get("max_profile_segments", 12))
         enroll_max = float(tse_cfg.get("enrollment_max_duration", 8.0))
         enroll_min = float(tse_cfg.get("enrollment_min_duration", 1.0))
+        source = str(emb_cfg.get("profile_source", "solo_frames"))
+        if source not in {"solo_frames", "turns"}:
+            raise ValueError(f"Unknown embeddings.profile_source: {source!r}")
         emb = self.embedder()
         emb.ensure_loaded()
 
         speakers = sorted({s.local_speaker for s in segments})
         reliable = self._reliable_segments(segments, overlaps)
         log_cb(f"Building speaker profiles for {len(speakers)} speaker(s)")
+        solo: dict[str, list[np.ndarray]] = {}
+        solo_seconds: dict[str, float] = {}
+        if source == "solo_frames":
+            solo, solo_seconds, _ = solo_vectors(
+                speech16, sr, segments, self._embed_fn(emb, sr), **self._solo_settings()
+            )
+        report: dict[str, dict[str, Any]] = {}
         for sid in speakers:
             clean = sorted(
                 (s for s in reliable if s.local_speaker == sid), key=lambda s: -s.span.duration
             )
-            if not clean:
-                # Speaker never speaks alone long enough: fall back to their longest turn.
-                clean = sorted(
-                    (s for s in segments if s.local_speaker == sid), key=lambda s: -s.span.duration
-                )[:1]
             enrollment: np.ndarray | None = None
-            for seg in clean[:max_segs]:
-                clip = _slice_16k(speech16, sr, seg.span)
-                if len(clip) < int(0.3 * sr):
-                    continue
-                with self._gpu():
-                    vec = emb.embed(clip, sr)
-                sample = EmbeddingSample(
-                    sid,
-                    vec,
-                    seg.span,
-                    quality=float(np.clip(seg.confidence * np.tanh(seg.span.duration / 2.0), 0, 1)),
-                    snr_db=estimate_snr_db(clip),
-                )
-                if sid not in self.bank.profiles:
-                    self.bank.create(sample, enrollment=None, sr=sr, speaker_id=sid)
-                else:
-                    self.bank.profiles[sid].samples.append(sample)
-                if enrollment is None and seg.span.duration >= enroll_min:
-                    enrollment = clip[: int(enroll_max * sr)]
-            if sid in self.bank.profiles and enrollment is not None:
-                prof = self.bank.profiles[sid]
-                prof.enrollment_audio = np.asarray(enrollment, dtype=np.float32)
-                prof.enrollment_sr = sr
+            for seg in clean:
+                if seg.span.duration >= enroll_min:
+                    enrollment = _slice_16k(speech16, sr, seg.span)[: int(enroll_max * sr)]
+                    break
+            kind = "solo_frames"
+            if sid in solo:
+                piece = solo_seconds[sid] / len(solo[sid])
+                for vec in solo[sid]:
+                    self._add_sample(
+                        bank,
+                        EmbeddingSample(
+                            sid, vec.astype(np.float32), TimeSpan(0.0, piece), quality=1.0
+                        ),
+                        sr,
+                    )
+            else:
+                kind = "turns"
+                turns = clean
+                if not turns:
+                    # Never alone long enough: the longest turn, which may hold another voice.
+                    kind = "longest_turn"
+                    turns = sorted(
+                        (s for s in segments if s.local_speaker == sid),
+                        key=lambda s: -s.span.duration,
+                    )[:1]
+                for seg in turns[:max_segs]:
+                    clip = _slice_16k(speech16, sr, seg.span)
+                    if len(clip) < int(0.3 * sr):
+                        continue
+                    with self._gpu():
+                        vec = emb.embed(clip, sr)
+                    quality = float(
+                        np.clip(seg.confidence * np.tanh(seg.span.duration / 2.0), 0, 1)
+                    )
+                    self._add_sample(
+                        bank,
+                        EmbeddingSample(sid, vec, seg.span, quality, snr_db=estimate_snr_db(clip)),
+                        sr,
+                    )
+                    if kind == "longest_turn" and seg.span.duration >= enroll_min:
+                        enrollment = clip[: int(enroll_max * sr)]
+            prof = bank.profiles.get(sid)
+            if prof is not None:
+                prof.clean = kind != "longest_turn"
+                if enrollment is not None:
+                    prof.enrollment_audio = np.asarray(enrollment, dtype=np.float32)
+                    prof.enrollment_sr = sr
+            report[sid] = {
+                "source": kind if prof is not None else "none",
+                "samples": len(prof.samples) if prof is not None else 0,
+                "solo_seconds": round(solo_seconds.get(sid, 0.0), 2),
+            }
+        extra["profiles"] = report
         self._maybe_unload(emb)
+
+    @staticmethod
+    def _add_sample(bank: SpeakerProfileBank, sample: EmbeddingSample, sr: int) -> None:
+        if sample.speaker_id not in bank.profiles:
+            bank.create(sample, enrollment=None, sr=sr, speaker_id=sample.speaker_id)
+        else:
+            bank.profiles[sample.speaker_id].samples.append(sample)
 
     def _extract(
         self,
@@ -780,6 +896,7 @@ class SpeakerExtractPipeline:
         segments: list[DiarizationSegment],
         overlaps: list[OverlapRegion],
         stitcher: TrackStitcher,
+        bank: SpeakerProfileBank,
         *,
         run_tse: bool,
         log_cb: ProgressCb,
@@ -806,7 +923,15 @@ class SpeakerExtractPipeline:
                 padded = stitcher.padded(part)
                 if is_overlap and run_tse:
                     out48 = self._extract_overlap(
-                        speech16, proc_sr, master_sr, sid, padded, enhance=enhance, use_sr=use_sr
+                        speech16,
+                        proc_sr,
+                        master_sr,
+                        sid,
+                        padded,
+                        segments,
+                        bank,
+                        enhance=enhance,
+                        use_sr=use_sr,
                     )
                     source = SourceType.OVERLAP
                 else:
@@ -844,22 +969,38 @@ class SpeakerExtractPipeline:
         master_sr: int,
         sid: str,
         span: TimeSpan,
+        segments: list[DiarizationSegment],
+        bank: SpeakerProfileBank,
         *,
         enhance: bool,
         use_sr: bool,
     ) -> np.ndarray:
         mix16 = _slice_16k(speech16, proc_sr, span)
-        centroid = self.bank.centroid(sid) if sid in self.bank.profiles else None
-        enroll, enroll_sr = (
-            self.bank.enrollment(sid) if sid in self.bank.profiles else (None, proc_sr)
-        )
+        target, own_clean = _voice(bank, sid)
+        enroll, enroll_sr = bank.enrollment(sid) if sid in bank.profiles else (None, proc_sr)
+        competing: np.ndarray | None = None
+        if bool(self.cfg.get("tse", {}).get("joint", True)):
+            # The separator returns one source per voice. Choosing this speaker's source
+            # together with the other speaker's keeps one source from landing on both
+            # tracks while the other voice is lost.
+            other = other_speaker(segments, sid, span)
+            if other is not None:
+                competing, other_clean = _voice(bank, other)
+                if target is not None and competing is not None and own_clean != other_clean:
+                    # A profile from a turn that may hold both voices is as close to one
+                    # source as to the other: the clean profile decides alone.
+                    if own_clean:
+                        competing = None
+                    else:
+                        target, enroll = None, None
         tse = self.tse()
         tse.ensure_loaded()
         with self._gpu():
             extracted = tse.extract(
                 mix16,
                 proc_sr,
-                target_embedding=centroid,
+                target_embedding=target,
+                competing_embedding=competing,
                 reference_audio=enroll,
                 reference_sample_rate=enroll_sr,
             )
@@ -892,6 +1033,7 @@ class SpeakerExtractPipeline:
         extra: dict[str, Any],
         *,
         stitcher: TrackStitcher | None,
+        input_name: str = "audio",
     ) -> PipelineResult:
         cfg = self.cfg
         out_cfg = cfg.get("output", {})
@@ -962,7 +1104,7 @@ class SpeakerExtractPipeline:
                 write_rttm(
                     segments,
                     output_dir / "diarization.rttm",
-                    uri=getattr(self, "_input_name", "audio"),
+                    uri=input_name,
                 )
             )
         if out_cfg.get("write_metadata", True):
@@ -982,7 +1124,7 @@ class SpeakerExtractPipeline:
                 chunks=[],
                 overlaps=[{"span": {"start": o.span.start, "end": o.span.end}} for o in overlaps],
                 similarities=similarities,
-                title=f"speaker-extract · {getattr(self, '_input_name', Path(info.path).stem)}",
+                title=f"speaker-extract · {input_name}",
                 segments=[
                     {"speaker": s.local_speaker, "start": s.span.start, "end": s.span.end}
                     for s in segments
