@@ -178,6 +178,23 @@ class BlindSeparationTSE(TargetSpeakerExtractor):
         except ImportError:  # pragma: no cover
             pass
 
+    # ----------------------------------------------------------------- separate
+    def separate(self, clip: np.ndarray) -> np.ndarray | None:
+        """The separator's sources ``(n_src, T)`` for ``clip`` (mono, ``model_sample_rate``).
+
+        No speaker matching: the caller reads the sources itself (the label cleanup asks
+        whether a stretch holds one voice or two). The clip is brought to a peak of 0.9
+        first. None when the separator did not load.
+        """
+        self.ensure_loaded()
+        if self._model is None:
+            return None
+        piece = np.asarray(clip, dtype=np.float32).reshape(-1)
+        peak = float(np.max(np.abs(piece))) if len(piece) else 0.0
+        if peak > 0:
+            piece = piece * (0.9 / peak)
+        return np.asarray(self._separate_sources(piece), dtype=np.float32)
+
     # ------------------------------------------------------------------ extract
     def extract(
         self,
