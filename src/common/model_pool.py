@@ -1,6 +1,6 @@
 """Thread-safe pool of lazily loaded model copies.
 
-Used for Whisper, Silero VAD, PANNs and WhisperX align models when several
+Used for Whisper, Silero VAD, BEATs and WhisperX align models when several
 threads need concurrent inference without sharing one model instance.
 """
 

@@ -11,7 +11,8 @@ client compatibility) and adds ``languages`` (distinct, in order of appearance).
 discriminated by ``kind``:
   - ``"speech"`` → ``text``, ``confidence``, optional per-chunk ``language``,
     optional ``speaker_id`` when diarization is enabled.
-  - ``"sound"``  → AudioSet ``label`` (English), class ``index``, ``score`` and
+  - ``"sound"``  → AudioSet ``label`` (English), ``index`` among the 447 strong-label
+    classes of the BEATs model, ``score`` and
     ``prompt_relevant`` (whether it should be fed to downstream LLMs).
 
 Per-request form flags (default ``false``): ``align``, ``diarize``, ``sound_events``.
@@ -295,6 +296,7 @@ async def transcribe(request: Request):
             aed_merge_gap_s=form.aed_merge_gap_s,
             aed_min_duration_s=form.aed_min_duration_s,
             aed_exclude_speech=form.aed_exclude_speech,
+            aed_smooth_s=form.aed_smooth_s,
         )
         log.info(
             "Transcription request: %s (%.1f KB, language=%s, align=%s, "

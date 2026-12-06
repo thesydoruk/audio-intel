@@ -4,7 +4,7 @@ name: audio-intel
 #   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 services:
   audio-intel:
-    image: ghcr.io/thesydoruk/audio-intel:${AUDIO_INTEL_VERSION:-2.5.0}
+    image: ghcr.io/thesydoruk/audio-intel:${AUDIO_INTEL_VERSION:-3.2.0}
     env_file:
       - path: .env
         required: false
@@ -12,7 +12,6 @@ services:
       - "${AUDIO_INTEL_PORT:-8080}:${AUDIO_INTEL_PORT:-8080}"
     volumes:
       - ${MODEL_CACHE_HOST_DIR:-./data/whisper}:/var/lib/whisper
-      - ${PANNS_CACHE_HOST_DIR:-./data/panns}:/root/panns_data
       - ${JOBS_HOST_DIR:-./data/jobs}:/var/lib/jobs
     environment:
       AUDIO_INTEL_PORT: ${AUDIO_INTEL_PORT:-8080}

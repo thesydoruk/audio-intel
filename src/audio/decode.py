@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+
+log = logging.getLogger("audio-intel")
 
 # Whisper / Silero VAD both operate on 16 kHz mono PCM.
 SAMPLE_RATE = 16000
@@ -34,6 +37,72 @@ def probe_media_duration(path: str) -> float:
         check=True,
     )
     return float(result.stdout.strip())
+
+
+#: Containers (FFmpeg demuxer names) the in-process decode takes; see below.
+_IN_PROCESS_FORMATS = frozenset({"wav", "flac", "mp3", "ogg"})
+
+
+def decode_to_wav_in_process(
+    source_path: str | Path, output_path: str | Path, *, sample_rate: int
+) -> bool:
+    """Decode a plain audio file into a mono 16-bit WAV with the FFmpeg libraries (PyAV).
+
+    Starting ``ffprobe`` and ``ffmpeg`` costs 60 ms or more per file whatever its
+    length, which is most of the work on a two-second clip. PyAV decodes and resamples
+    with the same libraries inside this process in a few milliseconds.
+
+    Only a WAV, FLAC, MP3 or Ogg file that is one audio stream and nothing else is
+    taken: for those the result is sample for sample what the ``ffmpeg`` program
+    writes (checked at several rates and channel counts). MP4 / M4A is left out, where
+    the program also trims the encoder's padding and this decode comes out up to
+    23 ms longer. Anything else, a decode error, an empty result or a missing PyAV
+    returns ``False`` with no output left behind, and the caller starts the ``ffmpeg``
+    program as before: it picks among several streams and can be stopped on a
+    timeout, which a decode inside the process cannot.
+    """
+    try:
+        import av
+    except ImportError:
+        return False
+
+    output_path = Path(output_path)
+    frames_written = 0
+    try:
+        with av.open(str(source_path), mode="r") as container:
+            streams = list(container.streams)
+            if len(streams) != 1 or streams[0].type != "audio":
+                return False
+            if container.format.name not in _IN_PROCESS_FORMATS:
+                return False
+            resampler = av.AudioResampler(format="s16", layout="mono", rate=sample_rate)
+            with sf.SoundFile(
+                str(output_path), mode="w", samplerate=sample_rate, channels=1, subtype="PCM_16"
+            ) as out:
+                for frame in container.decode(streams[0]):
+                    frames_written += _write_resampled(out, resampler.resample(frame))
+                frames_written += _write_resampled(out, resampler.resample(None))
+    except Exception as exc:  # noqa: BLE001 — any failure falls back to the ffmpeg program
+        log.debug("In-process decode of %s failed: %s", source_path, exc)
+        frames_written = 0
+    if frames_written <= 0:
+        output_path.unlink(missing_ok=True)
+        return False
+    return True
+
+
+def _write_resampled(out: sf.SoundFile, frames: object) -> int:
+    """Append resampler output (a frame, a list of frames or nothing) to ``out``."""
+    if frames is None:
+        return 0
+    written = 0
+    for frame in frames if isinstance(frames, list | tuple) else [frames]:
+        if frame is None:
+            continue
+        samples = frame.to_ndarray().reshape(-1)
+        out.write(samples)
+        written += int(samples.shape[0])
+    return written
 
 
 def _as_writable_mono_float32(audio: np.ndarray) -> np.ndarray:

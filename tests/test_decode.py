@@ -15,6 +15,7 @@ import soundfile as sf
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from audio_intel.audio.decode import (  # noqa: E402
+    decode_to_wav_in_process,
     extract_wav_window,
     load_audio_spans,
     load_audio_window,
@@ -106,6 +107,69 @@ class WavWindowReadTest(unittest.TestCase):
         self.assertEqual(len(extracted), int(round(0.5 * sample_rate)))
         expected = samples[sample_rate : sample_rate + sample_rate // 2]
         np.testing.assert_allclose(extracted, expected, atol=2 / 32767)
+
+
+class InProcessDecodeTest(unittest.TestCase):
+    """Plain audio files are decoded without starting ffmpeg."""
+
+    def setUp(self) -> None:
+        try:
+            import av  # noqa: F401
+        except ImportError:
+            self.skipTest("PyAV is not installed")
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.out = os.path.join(self.dir.name, "out.wav")
+
+    def test_16k_mono_flac_comes_out_sample_for_sample(self) -> None:
+        rng = np.random.default_rng(3)
+        pcm = (rng.uniform(-0.5, 0.5, 16000 * 2) * 32767).astype(np.int16)
+        source = os.path.join(self.dir.name, "take.flac")
+        sf.write(source, pcm, 16000, subtype="PCM_16")
+
+        self.assertTrue(decode_to_wav_in_process(source, self.out, sample_rate=16000))
+
+        decoded, rate = sf.read(self.out, dtype="int16")
+        self.assertEqual(rate, 16000)
+        np.testing.assert_array_equal(decoded, pcm)
+
+    def test_stereo_44k_wav_becomes_16k_mono(self) -> None:
+        t = np.arange(44100 * 3) / 44100.0
+        tone = (0.4 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32)
+        source = os.path.join(self.dir.name, "clip.wav")
+        sf.write(source, np.stack([tone, tone], axis=1), 44100, subtype="PCM_16")
+
+        self.assertTrue(decode_to_wav_in_process(source, self.out, sample_rate=16000))
+
+        info = sf.info(self.out)
+        self.assertEqual((info.samplerate, info.channels, info.subtype), (16000, 1, "PCM_16"))
+        self.assertAlmostEqual(info.frames / 16000, 3.0, delta=0.01)
+        decoded, _rate = sf.read(self.out, dtype="float32")
+        # Still the same tone at the same level.
+        self.assertAlmostEqual(
+            float(np.sqrt(np.mean(decoded[1600:-1600] ** 2))), 0.4 / np.sqrt(2), delta=0.01
+        )
+
+    def test_a_file_that_is_not_audio_is_left_to_ffmpeg(self) -> None:
+        source = os.path.join(self.dir.name, "notes.txt")
+        Path(source).write_text("not audio at all", encoding="utf8")
+
+        self.assertFalse(decode_to_wav_in_process(source, self.out, sample_rate=16000))
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_a_container_outside_the_checked_set_is_left_to_ffmpeg(self) -> None:
+        # Only WAV, FLAC, MP3 and Ogg were compared with the ffmpeg program's output.
+        pcm = np.zeros(16000, dtype=np.int16)
+        source = os.path.join(self.dir.name, "take.aiff")
+        sf.write(source, pcm, 16000, subtype="PCM_16", format="AIFF")
+
+        self.assertFalse(decode_to_wav_in_process(source, self.out, sample_rate=16000))
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_a_missing_file_is_left_to_ffmpeg(self) -> None:
+        missing = os.path.join(self.dir.name, "missing.flac")
+        self.assertFalse(decode_to_wav_in_process(missing, self.out, sample_rate=16000))
+        self.assertFalse(os.path.exists(self.out))
 
 
 if __name__ == "__main__":

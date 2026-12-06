@@ -26,6 +26,7 @@ class TranscriptionForm(BaseModel):
     aed_merge_gap_s: float | None = None
     aed_min_duration_s: float | None = None
     aed_exclude_speech: bool | None = None
+    aed_smooth_s: float | None = None
     aed_debug_top_n: int = 0
     align: bool = False
     diarize: bool = False

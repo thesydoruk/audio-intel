@@ -14,6 +14,10 @@ class SpeakerProfile:
     enrollment_audio: np.ndarray | None = None
     enrollment_sr: int = 16000
     enrollment_spans: list[TimeSpan] = field(default_factory=list)
+    # False when the samples come from a turn that may hold another voice (the
+    # speaker never talks alone long enough): such a profile cannot tell two
+    # separated sources apart.
+    clean: bool = True
 
     @property
     def centroid(self) -> np.ndarray | None:

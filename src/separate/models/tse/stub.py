@@ -21,10 +21,11 @@ class StubTSE(TargetSpeakerExtractor):
         sample_rate: int,
         *,
         target_embedding: np.ndarray | None = None,
+        competing_embedding: np.ndarray | None = None,
         reference_audio: np.ndarray | None = None,
         reference_sample_rate: int | None = None,
     ) -> np.ndarray:
-        _ = target_embedding, reference_audio, reference_sample_rate
+        _ = target_embedding, competing_embedding, reference_audio, reference_sample_rate
         mix = np.asarray(mixture, dtype=np.float32).reshape(-1)
         if sample_rate != self.sample_rate:
             mix = resample_audio(mix, sample_rate, self.sample_rate)

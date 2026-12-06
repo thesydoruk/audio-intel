@@ -2,7 +2,7 @@
 
 Pipeline:
   1. Prepare :class:`~audio_intel.audio.workspace.MediaWorkspace`: convert input once
-     to 16 kHz (+ 32 kHz if AED).
+     to 16 kHz (every stage, sound events included, reads that WAV).
   2. Run Silero VAD on the prepared 16 kHz WAV, then group regions into chunks.
   3. Transcribe each chunk by reading windows from the prepared WAV.
   4. Optionally align, diarize, and detect sound events — all reading from workspace files.
@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 
+from audio_intel.align.edges import LevelWindow, settle_word_edges
 from audio_intel.audio.chunking import Chunk
 from audio_intel.audio.workspace import MediaWorkspace
 from audio_intel.common.gpu_tokens import GpuTokens
@@ -33,7 +34,7 @@ from audio_intel.diarization.chunks import merge_speaker_ids_by_embedding, remap
 from audio_intel.diarization.embeddings import SpeakerEmbedder
 from audio_intel.diarization.merge import assign_speakers_to_segments, build_speaker_roster
 from audio_intel.diarization.pyannote import SpeakerDiarizer
-from audio_intel.events.panns import AedParams, AudioEventDetector
+from audio_intel.events.detector import AedParams, AudioEventDetector
 from audio_intel.jobs.separate_job import SeparationEngine
 from audio_intel.transcribe.alignment import (
     alignment_preload_languages,
@@ -47,7 +48,11 @@ from audio_intel.transcribe.alignment import (
 )
 from audio_intel.transcribe.engine import WhisperEngine, WhisperRuntime
 from audio_intel.transcribe.hallucination import HallucinationConfig, filter_segments
-from audio_intel.transcribe.segments import overall_confidence, speech_segment_to_timeline_dict
+from audio_intel.transcribe.segments import (
+    overall_confidence,
+    place_words_in_speech,
+    speech_segment_to_timeline_dict,
+)
 from audio_intel.vad.pipeline import VadPipeline
 
 log = logging.getLogger("audio-intel")
@@ -98,10 +103,10 @@ class Transcriber:
             unload_idle=cfg.unload_idle_models, idle_ttl_s=cfg.model_idle_ttl_s
         )
         per_request_workers = cfg.whisper_parallel_workers
-        whisper_pool_size = per_request_workers * concurrent
+        whisper_pool_size = decode_worker_count(cfg)
         log.info(
             "Loading Whisper %s with %d decode worker(s) sharing one copy of the weights "
-            "(device=%s, compute=%s, %d concurrent request(s), %d worker(s) per request)",
+            "(device=%s, compute=%s, %d concurrent request(s), %d chunk(s) at once per request)",
             cfg.model,
             whisper_pool_size,
             cfg.device,
@@ -227,8 +232,16 @@ class Transcriber:
                 "queue_max": self.cfg.max_queued_requests,
             },
             "gpu_tokens": self._tokens.snapshot(),
+            "batching": self._batching_snapshot(),
             "models": self._residency.snapshot(),
         }
+
+    def _batching_snapshot(self) -> dict:
+        """Model calls shared by concurrent requests: ``items / batches`` is the mean size."""
+        batching = {"whisper": self._engine.batching()}
+        if self.aed is not None:
+            batching["sound_events"] = self.aed.batching()
+        return batching
 
     # ---- batch lane entry points ---------------------------------------------------
 
@@ -252,17 +265,27 @@ class Transcriber:
         override_language: str | None = None,
         align: bool = False,
         priority: int = 1,
+        speech_spans: list[tuple[float, float]] | None = None,
     ) -> dict:
-        """Transcribe one file from the batch lane: no request slot, batch priority."""
+        """Transcribe one file from the batch lane: no request slot, batch priority.
+
+        ``speech_spans`` says where the speech is when the caller knows (the diarized
+        turns of a separated speaker track); the detector is then not asked.
+        """
         self._priority_local.priority = priority
-        return self._run(path, override_language, align=align, diarize=False, sound_events=False)
+        return self._run(
+            path,
+            override_language,
+            align=align,
+            diarize=False,
+            sound_events=False,
+            speech_spans=speech_spans,
+        )
 
     def detect_sounds_file(self, path: str, *, priority: int = 1) -> list[dict]:
         """Sound events of one file (a background stem) from the batch lane."""
         self._priority_local.priority = priority
-        with MediaWorkspace.prepare(
-            path, need_aed=True, aed_sample_rate=self.cfg.aed_sample_rate
-        ) as media:
+        with MediaWorkspace.prepare(path) as media:
             events, _debug = self._detect_sounds(media)
         return events
 
@@ -365,17 +388,14 @@ class Transcriber:
         sound_events: bool = False,
         aed_overrides: dict | None = None,
         aed_debug_top_n: int = 0,
+        speech_spans: list[tuple[float, float]] | None = None,
     ) -> dict:
         cfg = self.cfg
         language = override_language or cfg.forced_language
         run_started = time.perf_counter()
         run_aed = sound_events and self.aed is not None
 
-        with MediaWorkspace.prepare(
-            path,
-            need_aed=run_aed,
-            aed_sample_rate=cfg.aed_sample_rate,
-        ) as media:
+        with MediaWorkspace.prepare(path) as media:
             total_s = round(media.duration_s, 3)
             log.info(
                 "Transcription starting: %.1fs audio, language=%s, "
@@ -387,11 +407,15 @@ class Transcriber:
                 sound_events,
             )
 
-            chunks = self._vad.prepare_chunks_for_server(
-                media.whisper_path,
-                media.duration_s,
-                cfg,
-            )
+            known_speech = speech_spans is not None
+            if known_speech:
+                chunks = self._vad.chunks_from_spans(speech_spans, media.duration_s, cfg)
+            else:
+                chunks = self._vad.prepare_chunks_for_server(
+                    media.whisper_path,
+                    media.duration_s,
+                    cfg,
+                )
             if not chunks:
                 detected_sound_events: list[dict] = []
                 aed_debug: list[dict] = []
@@ -420,7 +444,8 @@ class Transcriber:
                 return result
 
             log.info(
-                "VAD produced %d chunks (whisper workers=%d)",
+                "%s produced %d chunks (whisper workers=%d)",
+                "Known speech spans" if known_speech else "VAD",
                 len(chunks),
                 cfg.whisper_parallel_workers,
             )
@@ -432,6 +457,7 @@ class Transcriber:
                 chunks,
                 language,
                 word_timestamps=not want_ctc,
+                known_speech=known_speech,
             )
             log.info(
                 "Whisper finished in %.1fs: %d speech segments (%d dropped as hallucinated), "
@@ -525,11 +551,13 @@ class Transcriber:
         language: str | None,
         *,
         word_timestamps: bool = True,
+        known_speech: bool = False,
     ) -> tuple[list[dict], list[str], list[str], list[dict]]:
         """Transcribe all VAD chunks, using parallel model copies when configured.
 
         Returns kept speech segments, their text parts, the languages seen, and
-        the segments the hallucination filter dropped.
+        the segments the hallucination filter dropped. ``known_speech``: the chunks'
+        speech regions are the caller's own, not the detector's guess.
         """
         if not chunks:
             return [], [], [], []
@@ -547,6 +575,7 @@ class Transcriber:
                         media,
                         language,
                         word_timestamps=word_timestamps,
+                        known_speech=known_speech,
                     )
                 )
                 is not None
@@ -569,6 +598,7 @@ class Transcriber:
                         media,
                         language,
                         word_timestamps=word_timestamps,
+                        known_speech=known_speech,
                     )
                     for chunk_index, chunk in jobs
                 ]
@@ -589,27 +619,39 @@ class Transcriber:
         language: str | None,
         *,
         word_timestamps: bool = True,
+        known_speech: bool = False,
     ) -> _ChunkTranscription | None:
         """Run faster-whisper on one contiguous VAD chunk."""
         clip = media.read_whisper_window(chunk.start, chunk.end)
         if clip.size == 0:
             return None
 
+        # The engine takes a token around each call into the model; windows of other
+        # requests may share that call, so this thread holds none while it waits.
+        priority = self._priority()
         try:
-            with self._tokens.hold(self._priority()):
-                transcription = self._engine.transcribe_array(
-                    clip,
-                    language=language,
-                    time_offset=chunk.start,
-                    word_timestamps=word_timestamps,
-                )
+            transcription = self._engine.transcribe_array(
+                clip,
+                language=language,
+                time_offset=chunk.start,
+                word_timestamps=word_timestamps,
+                gpu_guard=lambda: self._tokens.hold(priority),
+            )
         finally:
             del clip
 
         chunk_segments = [speech_segment_to_timeline_dict(seg) for seg in transcription.segments]
+        speech_spans = _chunk_speech_spans(chunk)
+        if known_speech:
+            # Outside these spans the audio is silence for certain, so a word timed
+            # there is mistimed: put it back before the segment is judged by its span.
+            chunk_segments = [
+                place_words_in_speech(seg, speech_spans, tolerance_s=self.cfg.chunk_pad_s)
+                for seg in chunk_segments
+            ]
         chunk_segments, dropped = filter_segments(
             chunk_segments,
-            speech_spans=_chunk_speech_spans(chunk),
+            speech_spans=speech_spans,
             audio_end=chunk.end,
             cfg=self._hallucination,
         )
@@ -629,20 +671,18 @@ class Transcriber:
     def _preload_alignment_models(self) -> None:
         from audio_intel.align import CTCAligner
 
-        pool_size = max(self.cfg.max_concurrent_requests, self.cfg.whisper_parallel_workers)
         for language in alignment_preload_languages(self.cfg):
             log.info(
-                "Loading WhisperX align model for language=%s (device=%s, workers=%d)",
+                "Loading WhisperX align model for language=%s (device=%s)",
                 language,
                 self.cfg.alignment_device or self.cfg.device,
-                pool_size,
             )
             aligner = CTCAligner(
                 build_alignment_config(self.cfg),
                 language=language,
                 device=self.cfg.device,
             )
-            aligner.ensure_ready(pool_size)  # type: ignore[union-attr]
+            aligner.ensure_ready()  # type: ignore[union-attr]
             self._aligners[language] = aligner
 
     def _ensure_aligner(self, language: str) -> object:
@@ -664,9 +704,7 @@ class Transcriber:
                 language=language,
                 device=self.cfg.device,
             )
-            aligner.ensure_ready(  # type: ignore[union-attr]
-                max(self.cfg.max_concurrent_requests, self.cfg.whisper_parallel_workers)
-            )
+            aligner.ensure_ready()  # type: ignore[union-attr]
             self._aligners[language] = aligner
             return aligner
 
@@ -709,6 +747,8 @@ class Transcriber:
         applied = False
         job_errors = 0
 
+        windows: list[LevelWindow | None] = [None] * len(speech_segments)
+
         def run_job(
             language: str, chunk: Chunk | None, indices: list[int]
         ) -> tuple[list[int], list[dict], int, str | None, bool]:
@@ -718,6 +758,9 @@ class Transcriber:
             if chunk is not None:
                 audio = media.read_whisper_window(chunk.start, chunk.end)
                 time_offset = chunk.start
+                window = LevelWindow.of(audio, offset_s=chunk.start)
+                for index in indices:
+                    windows[index] = window
             try:
                 merged, group_failed, group_aligned_at = self._align_segment_subset(
                     language,
@@ -784,6 +827,10 @@ class Transcriber:
             meta["alignment_failed"] = True
             return speech_segments, meta
 
+        # The CTC model places characters, not the sound around them: next to a pause
+        # a word's edges are moved out to where its sound starts and stops.
+        updated = settle_word_edges(updated, windows)
+
         meta.update(
             {
                 "alignment_applied": True,
@@ -843,12 +890,15 @@ class Transcriber:
             language_override=None,
             language=language,
         )
-        with self._tokens.hold(self._priority()):
-            aligned = aligner.align_transcript(  # type: ignore[union-attr]
-                transcript,
-                audio_path=audio_path,
-                audio=audio,
-            )
+        # The token covers the model's forward passes only: the CPU part of the
+        # alignment must not keep another request's GPU stage waiting.
+        priority = self._priority()
+        aligned = aligner.align_transcript(  # type: ignore[union-attr]
+            transcript,
+            audio_path=audio_path,
+            audio=audio,
+            gpu_guard=lambda: self._tokens.hold(priority),
+        )
         merged, failed_count = merge_aligned_speech_segments(local, aligned)
         if time_offset:
             merged = shift_speech_segments(merged, time_offset)
@@ -1010,8 +1060,8 @@ class Transcriber:
         aed_overrides: dict | None = None,
         aed_debug_top_n: int = 0,
     ) -> tuple[list[dict], list[dict]]:
-        """Run PANNs sound-event detection at 32 kHz; never fails the request."""
-        if self.aed is None or media.aed_path is None:
+        """Run sound-event detection on the 16 kHz WAV; never fails the request."""
+        if self.aed is None:
             return [], []
         with self._group_aed.use():
             return self._detect_sounds_loaded(media, aed_overrides, aed_debug_top_n)
@@ -1027,17 +1077,18 @@ class Transcriber:
             # Keep full precision — rounding up to 0.1s overshoots the WAV and
             # can leave AED with a past-EOF tail window.
             duration_s = media.duration_s
-            log.info(
-                "Sound detection starting: %.1fs at %d Hz", duration_s, self.cfg.aed_sample_rate
-            )
+            log.info("Sound detection starting: %.1fs", duration_s)
             params = AedParams.from_config(self.cfg).with_overrides(aed_overrides)
-            with self._tokens.hold(self._priority()):
-                events, debug = self.aed.detect_file(  # type: ignore[union-attr]
-                    media.aed_path,
-                    params=params,
-                    debug_top_n=aed_debug_top_n,
-                    duration_s=duration_s,
-                )
+            # The batch worker takes the token around a forward pass; this thread
+            # holds none while it reads audio, waits for its batch or builds events.
+            priority = self._priority()
+            events, debug = self.aed.detect_file(  # type: ignore[union-attr]
+                media.whisper_path,
+                params=params,
+                debug_top_n=aed_debug_top_n,
+                duration_s=duration_s,
+                gpu_guard=lambda: self._tokens.hold(priority),
+            )
             log.info(
                 "Sound detection finished in %.1fs: %d events",
                 time.perf_counter() - started,
@@ -1050,6 +1101,24 @@ class Transcriber:
                 time.perf_counter() - started,
             )
             return [], []
+
+
+# Past this many decodes at once one card gains nothing (measured on an RTX 5090 with
+# large-v3: 15.0 takes/s with 8 workers against 14.2 with 4), and each worker keeps
+# decode buffers of its own in VRAM.
+MAX_DECODE_WORKERS = 8
+
+
+def decode_worker_count(cfg: Config) -> int:
+    """Whisper decodes that can run at once: the CTranslate2 workers to load.
+
+    Every decode holds a GPU token, so workers beyond ``GPU_PARALLEL`` would never run
+    together; beyond :data:`MAX_DECODE_WORKERS` they would not help either.
+    """
+    wanted = cfg.whisper_parallel_workers * cfg.max_concurrent_requests
+    if cfg.gpu_parallel > 0:
+        wanted = min(wanted, cfg.gpu_parallel)
+    return max(1, min(wanted, MAX_DECODE_WORKERS))
 
 
 def _empty_alignment_meta(*, requested: bool = True) -> dict:
@@ -1093,7 +1162,7 @@ def _restore_tf32(cfg: Config) -> None:
     """pyannote disables TF32 process-wide on load; re-enable it when configured.
 
     TF32 trades a little matmul precision for speed on Ampere and newer cards.
-    pyannote turns it off for reproducible diarization, which also slows PANNs
+    pyannote turns it off for reproducible diarization, which also slows BEATs
     and wav2vec2 in the same process. Off by default: pyannote's choice stands
     unless ``TORCH_ALLOW_TF32=1``.
     """

@@ -52,6 +52,7 @@ class FakeTranscriber:
 
     def __init__(self, cfg, out_root: Path) -> None:
         self.calls: list[tuple[str, str]] = []
+        self.speech_spans: dict[str, list[tuple[float, float]] | None] = {}
         self.separation = SeparationEngine(cfg, providers={})
         # The engine's config comes from default.yaml; force the stub backends.
         base = self.separation.build_config
@@ -62,8 +63,11 @@ class FakeTranscriber:
 
         return nullcontext()
 
-    def transcribe_batch(self, path, *, override_language=None, align=False, priority=1):
+    def transcribe_batch(
+        self, path, *, override_language=None, align=False, priority=1, speech_spans=None
+    ):
         self.calls.append(("transcribe", Path(path).name))
+        self.speech_spans[Path(path).name] = speech_spans
         return {
             "segments": [
                 {
@@ -129,6 +133,11 @@ class SeparationJobTests(unittest.TestCase):
         self.assertTrue(all("embedding" in r for r in result["speakers"]))
         kinds = [kind for kind, _ in self.transcriber.calls]
         self.assertEqual(kinds.count("transcribe"), len(speakers))
+        # Every track is transcribed where its speaker's turns are, not where a detector hears speech.
+        self.assertEqual(set(self.transcriber.speech_spans), set(speakers.values()))
+        for spans in self.transcriber.speech_spans.values():
+            self.assertTrue(spans)
+            self.assertTrue(all(0.0 <= start < end <= 6.0 for start, end in spans))
         self.assertEqual(kinds.count("sounds"), 1)
         self.assertEqual(self.store.get(job.id).stage, "finishing")  # type: ignore[union-attr]
         for name in speakers.values():

@@ -15,7 +15,7 @@ speaker diarization, speaker voice vectors, sound events and word-level alignmen
 | Alignment       | WhisperX CTC               | Precise word-level timestamps                       |
 | Diarization     | pyannote 4.x (community-1) | `speaker_id` on each speech segment, speaker roster |
 | Speaker vectors | WeSpeaker (community-1)    | A 256-d voice embedding per speaker                 |
-| Sound events    | PANNs CNN14 / AudioSet     | Non-speech events with labels and scores            |
+| Sound events    | BEATs / AudioSet strong    | Non-speech events with labels and scores            |
 
 Input: anything ffmpeg can decode (wav, mp3, m4a, ogg, mp4, mov, …). One file per request.
 
@@ -25,11 +25,11 @@ dubbing and per-speaker ASR. It runs through the service as a background job tha
 transcribes every speaker track ([`separate=true`](#post-v1audiotranscriptions-with-separatetrue);
 see [docs/separate/USAGE.md](docs/separate/USAGE.md)).
 
-| Stage (separation) | Technology                         | What you get                                                                         |
-| ------------------ | ---------------------------------- | ------------------------------------------------------------------------------------ |
-| Speech / bed       | BS-RoFormer + gated bed            | Vocals stem + background: the mix where nobody speaks, the instrumental under speech |
-| Speakers           | pyannote community-1 on the vocals | Global speaker turns and overlap regions                                             |
-| Overlaps           | SpeechBrain SepFormer              | Each overlapped speaker extracted to its track                                       |
+| Stage (separation) | Technology                               | What you get                                                                         |
+| ------------------ | ---------------------------------------- | ------------------------------------------------------------------------------------ |
+| Speech / bed       | BS-RoFormer + gated bed                  | Vocals stem + background: the mix where nobody speaks, the instrumental under speech |
+| Speakers           | Nemotron-3 diarization on the vocals     | Speaker turns and overlap regions; no voice samples or cast list needed              |
+| Overlaps           | MossFormer2 + voice profiles of the file | Each overlapped speaker extracted to their own track                                 |
 
 ## Contents
 
@@ -59,9 +59,9 @@ The Docker image and the `cu128` torch index below cover every card from Ampere 
 (RTX 50xx).
 
 **Disk.** The Docker image is about 6 GB to download (13 GB unpacked). Models are downloaded
-on first use into a cache that survives restarts: Whisper `large-v3` about 3 GB, pyannote and
-PANNs a few hundred MB, the separation models (BS-RoFormer 640 MB, SepFormer) on the first
-separation job. Each job keeps its input, tracks (24-bit 48 kHz WAVs, so a few hundred MB
+on first use into a cache that survives restarts: Whisper `large-v3` about 3 GB, pyannote a few hundred MB,
+the sound-event model (BEATs) 364 MB, the separation models (BS-RoFormer 640 MB, MossFormer2
+670 MB, Nemotron-3 diarization 400 MB) on the first separation job. Each job keeps its input, tracks (24-bit 48 kHz WAVs, so a few hundred MB
 per hour of audio) and stage cache in `JOBS_DIR` until `JOBS_RESULT_TTL_H` expires.
 
 ## Install
@@ -80,14 +80,13 @@ If that prints your GPU, start the service:
 docker run -d --name audio-intel --gpus all --restart unless-stopped \
   -p 8080:8080 \
   -v audio-intel-models:/var/lib/whisper \
-  -v audio-intel-panns:/root/panns_data \
   -v audio-intel-jobs:/var/lib/jobs \
   -e HF_HOME=/var/lib/whisper -e TORCH_HOME=/var/lib/whisper/torch \
   -e JOBS_DIR=/var/lib/jobs \
-  ghcr.io/thesydoruk/audio-intel:2.5.0
+  ghcr.io/thesydoruk/audio-intel:3.2.0
 ```
 
-The named volumes keep downloaded models (Whisper, pyannote, PANNs, BS-RoFormer) and separation
+The named volumes keep downloaded models (Whisper, pyannote, BEATs, the separation models) and separation
 jobs across restarts and upgrades. On the first start
 the container downloads Whisper before it answers, so give it a few minutes, then check:
 
@@ -96,7 +95,7 @@ curl http://localhost:8080/health
 ```
 
 ```json
-{"status": "ok", "version": "2.5.0", "model": "large-v3", "diarization_enabled": false,
+{"status": "ok", "version": "3.2.0", "model": "large-v3", "diarization_enabled": false,
  "speaker_embedding_model": null, "alignment_enabled": false}
 ```
 
@@ -121,8 +120,8 @@ docker compose logs -f        # watch the first-start model download
 curl http://localhost:8080/health
 ```
 
-Models are cached in `./data/whisper` and `./data/panns`, separation jobs in `./data/jobs`
-(override with `MODEL_CACHE_HOST_DIR` / `PANNS_CACHE_HOST_DIR` / `JOBS_HOST_DIR`). Pin another
+Models are cached in `./data/whisper`, separation jobs in `./data/jobs`
+(override with `MODEL_CACHE_HOST_DIR` / `JOBS_HOST_DIR`). Pin another
 release with `AUDIO_INTEL_VERSION=x.y.z` in `.env`.
 
 To build the image from your checkout instead of pulling it (about 10 minutes):
@@ -214,10 +213,11 @@ takes a few extra seconds. If the token cannot fetch them, the request still ret
 transcript, only without `speaker_id`, and the log says why. Every later `diarize=true`
 request retries the load, so once the terms are accepted no restart is needed.
 
-Separation jobs (`separate=true`) need `HF_TOKEN` too, since they diarize with the same gated
-model. With `SPEAKERS_ENABLED=1` a job borrows the service's loaded pyannote pipeline and
-embedding model, and the job's `speakers` roster gets embeddings. With `SPEAKERS_ENABLED=0` the
-job loads its own pyannote copies, and the roster has no `embedding`.
+Separation jobs (`separate=true`) need `HF_TOKEN` too: their diarization model (Nemotron-3) is
+not gated, but the voice profiles that keep speakers apart come from the embedding model of
+the same gated pyannote repository. With `SPEAKERS_ENABLED=1` a job borrows the service's
+loaded embedding model, and the job's `speakers` roster gets embeddings. With
+`SPEAKERS_ENABLED=0` the job loads its own copy, and the roster has no `embedding`.
 
 ## Uninstall
 
@@ -226,15 +226,15 @@ delete the downloaded models:
 
 ```bash
 docker rm -f audio-intel
-docker rmi ghcr.io/thesydoruk/audio-intel:2.5.0
-docker volume rm audio-intel-models audio-intel-panns audio-intel-jobs   # models and jobs (optional)
+docker rmi ghcr.io/thesydoruk/audio-intel:3.2.0
+docker volume rm audio-intel-models audio-intel-jobs   # models and jobs (optional)
 ```
 
 **Docker Compose** — from the clone:
 
 ```bash
 docker compose down --rmi all                       # container, network and image
-rm -rf data/whisper/* data/panns/* data/jobs/*      # models and jobs (optional)
+rm -rf data/whisper/* data/jobs/*                   # models and jobs (optional)
 ```
 
 If you built locally, add `-f docker-compose.build.yml` to the `down` command so the
@@ -244,7 +244,7 @@ If you built locally, add `-f docker-compose.build.yml` to the `down` command so
 
 ```bash
 ./scripts/uninstall.sh            # keeps models and .env
-./scripts/uninstall.sh --purge    # also deletes data/whisper, data/panns and .env
+./scripts/uninstall.sh --purge    # also deletes data/whisper and .env
 ```
 
 ```powershell
@@ -284,7 +284,7 @@ over `.env`. Every variable is documented with its values and effect in
 | `ASR_LANGUAGE`             | `auto`      | Force one language (`uk`, `en`, …) instead of detecting per chunk                                                |
 | `ASR_HALLUCINATION_FILTER` | `1`         | Drop decoded text that no VAD speech backs (music, padding); see `.env.example`                                  |
 | `ASR_DEVICE`               | `cuda`      | `cpu` to run without a GPU (pair with `ASR_COMPUTE_TYPE=int8`)                                                   |
-| `MAX_CONCURRENT_REQUESTS`  | `2`         | Requests processed at once; the rest wait in line                                                                |
+| `MAX_CONCURRENT_REQUESTS`  | `2`         | Requests processed at once (1–64); the rest wait in line. See [Many short files](#many-short-files)              |
 | `GPU_PARALLEL`             | `2`         | Model stages allowed on the GPU at once (0 = unlimited); batch waits behind interactive                          |
 | `UNLOAD_IDLE_MODELS`       | `0`         | Unload diarization / embeddings / sound events / alignment / separation after `MODEL_IDLE_TTL_S` idle            |
 | `SEPARATE_ENABLED`         | `1`         | Accept separation jobs (`separate=true`); `BATCH_CONCURRENT_JOBS`, `BATCH_QUEUE_MAX`, `JOBS_DIR`                 |
@@ -294,15 +294,59 @@ over `.env`. Every variable is documented with its values and effect in
 | `MAX_UPLOAD_MB`            | `4096`      | Largest upload; past it the answer is `413` (0 = no limit)                                                       |
 | `HTTP_LIMIT_CONCURRENCY`   | `0`         | Open connections served at once, `503` past it (0 = no limit); also `HTTP_BACKLOG`, `HTTP_KEEPALIVE_S`           |
 | `ASR_PARALLEL_WORKERS`     | `1`         | Whisper decode workers per request: faster on long files, a little more VRAM                                     |
+| `ASR_BATCH_WINDOWS`        | `8`         | Whisper windows of concurrent requests decoded in one call (1 = each on its own)                                 |
 | `SPEAKERS_ENABLED`         | `0`         | Load diarization (needs `HF_TOKEN`, see above)                                                                   |
-| `SOUND_EVENTS_ENABLED`     | `1`         | Load PANNs for sound events                                                                                      |
+| `SOUND_EVENTS_ENABLED`     | `1`         | Allow sound events (BEATs loads on the first `sound_events=true` request)                                        |
 | `WORD_ALIGN_ENABLED`       | `0`         | Load WhisperX CTC alignment models                                                                               |
 | `AUDIO_INTEL_PORT`         | `8080`      | HTTP port                                                                                                        |
 
-Whisper loads its weights once and runs `MAX_CONCURRENT_REQUESTS × ASR_PARALLEL_WORKERS`
-CTranslate2 decode workers on them, so more workers cost only decode workspace, not another
-~0.9 GB copy of the model. `SPEAKERS_PARALLEL_WORKERS` / `SPEAKERS_EMBED_WORKERS` still
-multiply by `MAX_CONCURRENT_REQUESTS` as separate diarization model copies.
+Whisper, the alignment model and the sound-event model are each loaded once and shared by
+all requests, so more requests at once cost working memory, not more copies of the weights.
+Whisper runs `MAX_CONCURRENT_REQUESTS × ASR_PARALLEL_WORKERS` CTranslate2 decode workers on
+its one copy, but never more than `GPU_PARALLEL` (a decode holds a GPU token) and never more
+than 8. `SPEAKERS_PARALLEL_WORKERS` / `SPEAKERS_EMBED_WORKERS` still multiply by
+`MAX_CONCURRENT_REQUESTS` as separate diarization model copies.
+
+### Many short files
+
+A two-second clip costs almost as much as a ten-second one: Whisper encodes a full 30 s
+window either way, and every stage has a fixed price per request. Throughput on short files
+comes from running many requests at once, and the service is built to make that cheap:
+
+- A plain audio file (WAV, FLAC, MP3 or Ogg with a single audio stream) is decoded inside
+  the process, without starting `ffprobe` and `ffmpeg`; the samples are the same.
+- Whisper windows of requests that arrive together are decoded in one call
+  (`ASR_BATCH_WINDOWS`), and so are their sound-event windows
+  (`SOUND_EVENTS_BATCH_WINDOWS`). Nothing waits on a timer: a lone request runs at once, and
+  batches form only from what queued while the previous call was on the GPU. Whisper windows
+  are shared for requests with `align=true`; without it Whisper makes the word timestamps
+  itself and keeps each window's encoder pass to itself.
+- A request holds a GPU token only while a model is running for it, so the CPU work of one
+  request (decoding, VAD, word grouping) overlaps the GPU work of another.
+- NumPy's BLAS runs on one thread when the models are on a GPU (`BLAS_THREADS`). At its
+  default it keeps a thread per core spinning after every small matrix product, which on a
+  32-core host cost a fifth of the throughput once requests overlapped.
+
+Send one file per request, many requests in parallel, and raise the two limits together:
+`MAX_CONCURRENT_REQUESTS` to the number of files you send at once, `GPU_PARALLEL` to how many
+model calls the card should run side by side. `MAX_QUEUED_REQUESTS` bounds how many more may
+wait.
+
+Measured on one RTX 5090 with `large-v3` (float16) on voice takes of 0.5–10 s, each request
+with `language=en align=true sound_events=true`:
+
+| `MAX_CONCURRENT_REQUESTS` / `GPU_PARALLEL` | Requests in flight | Files per second | VRAM in use |
+| ------------------------------------------ | ------------------ | ---------------- | ----------- |
+| 2 / 2 (defaults)                           | 1                  | 6                | 7 GB        |
+| 2 / 2 (defaults)                           | 8                  | 9                | 7 GB        |
+| 16 / 4                                     | 16                 | 13               | 8.5 GB      |
+| 32 / 4                                     | 32                 | 13               | 9.5 GB      |
+
+Past `GPU_PARALLEL=4` the card is busy and more requests in flight only wait longer. The
+recognised text does not depend on the load: over 2,905 takes the word error rate was the
+same with shared Whisper calls, without them (`ASR_BATCH_WINDOWS=1`) and with two requests at
+a time. As between any two runs, about one file in a hundred (a laugh or a grunt for the most
+part) comes out with a different word where two readings score almost the same.
 
 Variable groups:
 
@@ -312,10 +356,11 @@ Variable groups:
 | `LOG_LEVEL`                                                                  | Log level                                                |
 | `MAX_*_REQUESTS`                                                             | Parallel HTTP requests and queue length                  |
 | `ASR_*`                                                                      | Model, device, decode, parallel workers                  |
+| `BLAS_THREADS`                                                               | Threads of NumPy's BLAS (`auto`: 1 on a GPU)             |
 | `MODEL_CACHE_DIR`                                                            | Model cache (HF + faster-whisper)                        |
 | `HF_TOKEN`                                                                   | Hugging Face token for pyannote                          |
 | `VAD_*`                                                                      | Silero VAD and chunk splitting                           |
-| `SOUND_EVENTS_*`                                                             | PANNs — sound events                                     |
+| `SOUND_EVENTS_*`                                                             | BEATs — sound events                                     |
 | `SPEAKERS_*`                                                                 | pyannote — speakers + embeddings                         |
 | `WORD_ALIGN_*`                                                               | WhisperX CTC alignment                                   |
 | `GPU_PARALLEL`, `UNLOAD_IDLE_MODELS`, `MODEL_IDLE_TTL_S`, `TORCH_ALLOW_TF32` | GPU sharing, idle unload, TF32                           |
@@ -326,7 +371,7 @@ Variable groups:
 [`src/separate/default.yaml`](src/separate/default.yaml) jobs should change (only the keys it
 lists; the rest keep their defaults); `SEPARATE_DEVICE` defaults to `ASR_DEVICE`.
 
-`MODEL_CACHE_HOST_DIR`, `PANNS_CACHE_HOST_DIR`, `JOBS_HOST_DIR`, `AUDIO_INTEL_VERSION` and
+`MODEL_CACHE_HOST_DIR`, `JOBS_HOST_DIR`, `AUDIO_INTEL_VERSION` and
 `CUDA_VISIBLE_DEVICES` are read only by Docker Compose, not by the Python app.
 
 ## HTTP API
@@ -339,6 +384,9 @@ outside scheduler:
 
 - `requests`: `in_flight`, `queued`, `max`, `queue_max`.
 - `gpu_tokens`: `in_use`, `waiting`, `max` (`GPU_PARALLEL`).
+- `batching`: for `whisper` and `sound_events`, the model calls shared by concurrent requests
+  so far: `batches` (calls), `items` (windows in them), `queued`. `items / batches` is the
+  mean batch size.
 - `batch` (when `SEPARATE_ENABLED=1`): `running`, `queued`, `max`, `queue_max` of the job lane
   and `jobs` counts by status.
 - `models.groups`: per group (`asr`, `diarization`, `speaker_embedding`, `sound_events`,
@@ -352,16 +400,16 @@ outside scheduler:
 
 OpenAI-compatible multipart endpoint. **One file per request.**
 
-| Field                           | Default        | Description                          |
-| ------------------------------- | -------------- | ------------------------------------ |
-| `file`                          | —              | Audio/video file (required)          |
-| `language`                      | auto           | Force language (`uk`, `en`, …)       |
-| `response_format`               | `verbose_json` | `verbose_json` or `text`             |
-| `align`                         | `false`        | WhisperX CTC alignment               |
-| `diarize`                       | `false`        | Speaker diarization                  |
-| `sound_events`                  | `false`        | PANNs sound events                   |
-| `aed_min_score`, `aed_top_k`, … | server default | Per-request AED tuning               |
-| `aed_debug_top_n`               | `0`            | Top-N AudioSet peaks for diagnostics |
+| Field                              | Default        | Description                          |
+| ---------------------------------- | -------------- | ------------------------------------ |
+| `file`                             | —              | Audio/video file (required)          |
+| `language`                         | auto           | Force language (`uk`, `en`, …)       |
+| `response_format`                  | `verbose_json` | `verbose_json` or `text`             |
+| `align`                            | `false`        | WhisperX CTC alignment               |
+| `diarize`                          | `false`        | Speaker diarization                  |
+| `sound_events`                     | `false`        | Sound events (BEATs)                 |
+| `aed_min_score`, `aed_smooth_s`, … | server default | Per-request AED tuning               |
+| `aed_debug_top_n`                  | `0`            | Top-N AudioSet peaks for diagnostics |
 
 A post-ASR stage runs only when it is enabled on the server (`*_ENABLED=1`) **and** requested
 (`=true`). Asking for a stage the server has disabled is not an error; it is skipped.
@@ -417,8 +465,8 @@ One timeline in `segments`, speech and sounds sorted by time and told apart by `
 
 - `speech` segments: `text`, `confidence`, optionally `language`, `speaker_id`, `words[]`
   (with `align=true`).
-- `sound` segments: AudioSet `label` and class `index`, `score`, and `prompt_relevant`
-  (whether it is worth feeding to a downstream LLM).
+- `sound` segments: AudioSet `label`, class `index` among the 447 strong-label classes of the
+  model, `score`, and `prompt_relevant` (whether it is worth feeding to a downstream LLM).
 - `languages`: every detected language in order of appearance; `language` is the first,
   for OpenAI compatibility.
 - `confidence`: duration-weighted mean over speech.
@@ -435,7 +483,7 @@ The same upload becomes a **separation job**: the answer is `202` with `{"id", "
 at a time, `BATCH_QUEUE_MAX` waiting, `503` beyond that). The job separates the recording into
 one 48 kHz track per speaker plus the background bed, transcribes every speaker track on its
 own (speaker known before decoding, no diarization), embeds each speaker from its track, and
-with `sound_events=true` runs PANNs on the background stem. `language` and `align` apply as
+with `sound_events=true` runs BEATs on the background stem. `language` and `align` apply as
 for a plain request.
 
 ```bash
@@ -515,28 +563,43 @@ upload (1 file) → MediaWorkspace → VAD → Whisper (parallel chunks)
                 → [align] → [diarize ∥ sound_events] → JSON
 ```
 
-1. **Decode once.** The upload is converted into a temporary `MediaWorkspace`: a 16 kHz mono
-   WAV for speech stages and, with `sound_events`, a 32 kHz one for PANNs. One ffmpeg run
-   writes both, and every later stage reads windows from these files instead of
-   re-decoding. The directory is deleted when the request finishes.
+1. **Decode once.** The upload is converted into a temporary `MediaWorkspace`: one 16 kHz mono
+   WAV that every later stage, sound events included, reads windows from instead of
+   re-decoding. A WAV, FLAC, MP3 or Ogg file that is a single audio stream is decoded in the
+   process with the FFmpeg libraries; video, MP4 / M4A, several streams, or anything those
+   fail on goes through the `ffmpeg` program. The directory is deleted when the request finishes.
 1. **Find speech.** Silero VAD streams through the 16 kHz WAV in blocks (`VAD_STREAM_BLOCK_S`)
    without loading the whole file, and cuts speech into chunks of at most `VAD_MAX_CHUNK_S`.
 1. **Transcribe.** Whisper transcribes the chunks in parallel (`ASR_PARALLEL_WORKERS`),
-   detecting the language per chunk, so mixed-language recordings come out right.
+   detecting the language per chunk, so mixed-language recordings come out right. Windows of
+   requests that are waiting at the same moment share one decode call (`ASR_BATCH_WINDOWS`).
 1. **Post-ASR stages**, as requested:
-   - **Alignment** refines word timestamps with a WhisperX CTC model for the language.
+   - **Alignment** refines word timestamps with a WhisperX CTC model for the language. Each
+     segment keeps its text and gets the words of all its sentences; its start and end become
+     those of its first and last word. The words are placed over the whole stretch Whisper
+     gave the segment (cut at the end of the audio), so a pause inside a line does not pull
+     the words after it forward. A CTC model marks where a character is emitted, not where
+     its sound starts and stops, so next to a pause the edges of a word are then moved out
+     to where its sound does (the level 30 dB below the word's loudest 10 ms, and above the
+     background): a clip cut at a segment's start and end holds the whole first and last
+     word. An edge never passes the neighbouring word, and it stays where the model put it
+     when the sound runs on for longer than 0.5 s after a word (0.3 s before it) with no
+     recognised word there: that is speech the recogniser left out, a laugh or music, not
+     the word.
    - **Diarization** runs pyannote on in-memory windows of the 16 kHz WAV. Files longer than
      `SPEAKERS_CHUNK_S` (default 600 s) are diarized in overlapping chunks in parallel
      (`SPEAKERS_PARALLEL_WORKERS`). Speakers are
      then linked across chunks by voice: first within the overlap, then against every
      speaker seen so far, and a final pass merges duplicate ids whose voices match
      (`SPEAKERS_LINK_THRESHOLD`). `SPEAKERS_CHUNK_S=0` diarizes the file in one pass.
-   - **Sound events** run PANNs over 60 s windows in parallel
-     (`SOUND_EVENTS_PARALLEL_WORKERS`); diarization and sound events run side by side.
+   - **Sound events** run BEATs fine-tuned on AudioSet strong labels (447 classes, 40 ms
+     frames) over 10 s windows, `SOUND_EVENTS_BATCH_WINDOWS` at a time; a short take is
+     padded to 10 s. Framewise probabilities are smoothed over `SOUND_EVENTS_SMOOTH_S` and
+     thresholded into events. Diarization and sound events run side by side.
 
-Whisper, VAD (one copy per concurrent request), and the alignment models for
+Whisper, VAD (one copy per concurrent request, a few MB each), and the alignment models for
 `WORD_ALIGN_PRELOAD` languages load at startup.
-PANNs, pyannote, and alignment models for other languages load on the first request that
+BEATs, pyannote, and alignment models for other languages load on the first request that
 needs them, which keeps startup VRAM low on shared GPUs.
 
 ### Separation jobs
@@ -548,15 +611,22 @@ separate=true → JOBS_DIR/<id>/ → batch lane (BATCH_CONCURRENT_JOBS)
 
 1. **Separate.** The pipeline from [docs/separate/USAGE.md](docs/separate/USAGE.md) runs on the
    upload: BS-RoFormer splits speech from the bed (the background keeps the original mix
-   wherever nobody speaks and takes the instrumental stem only under speech), pyannote
-   diarizes the vocals stem, SepFormer
-   handles overlaps, and each speaker gets a full-length 48 kHz track. It borrows the
-   service's pyannote pipeline (and, with `SEPARATE_EMBEDDINGS=wespeaker`, its embedding
-   model), so only RoFormer and SepFormer are extra; they form the `separation` model group.
+   wherever nobody speaks and takes the instrumental stem only under speech), Nemotron-3
+   diarizes the vocals stem, every speaker gets a voice profile from the stretches of the
+   file where they talk alone, MossFormer2 splits overlapped speech and the profiles decide
+   which voice goes to which track, and each speaker gets a full-length 48 kHz track. No
+   voice samples and no cast list are needed. With `SEPARATE_EMBEDDINGS=wespeaker` the job
+   borrows the service's embedding model, so RoFormer, Nemotron-3 and MossFormer2 are the
+   extra models; they form the `separation` model group.
 1. **Transcribe each track** with the same Whisper as interactive requests. The speaker is
    known before decoding, and with the music gone the hallucination filter has less to do.
+   Where the speech is on a track is known too: it is the speaker's diarized turns, the rest
+   is silence. So the speech detector (Silero) is not asked for a track, and Whisper is shown
+   every turn, a shout or a two-word reply the detector would pass over included. A word
+   Whisper times inside the silence is put back into the turn it belongs to before the
+   hallucination filter looks at the segment.
 1. **Embed** each speaker from their own track, in the same space as `/v1/speakers/embed`.
-1. **Sound events** (with `sound_events=true`) run PANNs on the background track.
+1. **Sound events** (with `sound_events=true`) run BEATs on the background track.
 
 Every GPU stage of a job takes a GPU token at batch priority, so interactive requests get the
 card first at each stage boundary. A job's stage cache lives in `JOBS_DIR/cache`.
@@ -595,21 +665,23 @@ more than protection from slow clients.
 
 ## Troubleshooting
 
-| Symptom                                                                                          | Cause and fix                                                                                                                                                                     |
-| ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/health` does not answer for minutes after the first start                                      | Whisper is downloading (about 3 GB for `large-v3`). Follow `docker logs -f audio-intel`; the cache volume makes later starts fast.                                                |
-| `whisper.device is 'cuda' but no CUDA GPU is available`                                          | The container has no GPU: add `--gpus all` and install the NVIDIA Container Toolkit, or switch to [CPU-only](#cpu-only). Locally, `torch` may be a CPU build (see `TORCH_INDEX`). |
-| No `speaker_id` / `speakers` in the response                                                     | Needs both `SPEAKERS_ENABLED=1` on the server and `diarize=true` in the request. If both are set, look for `Speaker diarization` errors in the logs (next row).                   |
-| Log: `Speaker diarization models failed to load` with `GatedRepoError 403` or `accept its terms` | The account behind `HF_TOKEN` has not accepted the model's conditions. Accept them on the model page; the next `diarize=true` request loads the models, no restart needed.        |
-| `Could not load libtorchcodec` (local install)                                                   | pyannote 4 decodes audio through torchcodec, which needs FFmpeg 4–7 shared libraries. Install your distribution's ffmpeg libraries, or use the Docker image, which has them.      |
-| `CUDA out of memory`                                                                             | Too many model copies: lower `ASR_PARALLEL_WORKERS`, `MAX_CONCURRENT_REQUESTS`, `SPEAKERS_*_WORKERS`, or use `ASR_MODEL=large-v3-turbo`.                                          |
-| The first `diarize` / `sound_events` request is slower than the rest                             | Expected: those models load on first use.                                                                                                                                         |
-| `bind: address already in use`                                                                   | Port 8080 is taken: map another one (`-p 9090:8080`, or `AUDIO_INTEL_PORT` in `.env`).                                                                                            |
-| `separate=true` or `/v1/jobs` answers `404` `SEPARATE_ENABLED=0: no job lane`                    | The job lane is off: set `SEPARATE_ENABLED=1` and restart.                                                                                                                        |
-| Job `failed` with `Failed to load pyannote/speaker-diarization-community-1`                      | Separation diarizes with the gated pyannote model: set `HF_TOKEN` and accept the model's conditions.                                                                              |
-| Job `failed` with `server restarted before the job finished`                                     | Jobs are not resumed after a restart; submit the file again.                                                                                                                      |
-| Job result has `speakers` without `embedding`                                                    | `SPEAKERS_ENABLED=0`: the roster embeddings come from the service's speaker model. Enable it (with `HF_TOKEN`).                                                                   |
-| The first separation job is slow to start                                                        | BS-RoFormer (640 MB) and SepFormer download and load on first use (the `separation` model group).                                                                                 |
+| Symptom                                                                                          | Cause and fix                                                                                                                                                                        |
+| ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `/health` does not answer for minutes after the first start                                      | Whisper is downloading (about 3 GB for `large-v3`). Follow `docker logs -f audio-intel`; the cache volume makes later starts fast.                                                   |
+| `whisper.device is 'cuda' but no CUDA GPU is available`                                          | The container has no GPU: add `--gpus all` and install the NVIDIA Container Toolkit, or switch to [CPU-only](#cpu-only). Locally, `torch` may be a CPU build (see `TORCH_INDEX`).    |
+| No `speaker_id` / `speakers` in the response                                                     | Needs both `SPEAKERS_ENABLED=1` on the server and `diarize=true` in the request. If both are set, look for `Speaker diarization` errors in the logs (next row).                      |
+| Log: `Speaker diarization models failed to load` with `GatedRepoError 403` or `accept its terms` | The account behind `HF_TOKEN` has not accepted the model's conditions. Accept them on the model page; the next `diarize=true` request loads the models, no restart needed.           |
+| `Could not load libtorchcodec` (local install)                                                   | pyannote 4 decodes audio through torchcodec, which needs FFmpeg 4–7 shared libraries. Install your distribution's ffmpeg libraries, or use the Docker image, which has them.         |
+| `CUDA out of memory`                                                                             | Too many model copies: lower `ASR_PARALLEL_WORKERS`, `MAX_CONCURRENT_REQUESTS`, `SPEAKERS_*_WORKERS`, or use `ASR_MODEL=large-v3-turbo`.                                             |
+| The first `diarize` / `sound_events` request is slower than the rest                             | Expected: those models load on first use.                                                                                                                                            |
+| `bind: address already in use`                                                                   | Port 8080 is taken: map another one (`-p 9090:8080`, or `AUDIO_INTEL_PORT` in `.env`).                                                                                               |
+| `separate=true` or `/v1/jobs` answers `404` `SEPARATE_ENABLED=0: no job lane`                    | The job lane is off: set `SEPARATE_ENABLED=1` and restart.                                                                                                                           |
+| Job `failed` with `Failed to load pyannote/speaker-diarization-community-1`                      | Separation takes its voice profiles (and, with `diarization.backend: pyannote_community1`, its diarization) from the gated pyannote model: set `HF_TOKEN` and accept its conditions. |
+| Job `failed` with `Failed to load nvidia/Nemotron-3-Diarization`                                 | Local install with `transformers` older than 5.18: `pip install "transformers>=5.18,<6"` (the image has it), or set `diarization.backend: pyannote_community1` in `SEPARATE_CONFIG`. |
+| Log: `mossformer2 TSE unavailable … falling back to adaptive Wiener`                             | Local install without ClearerVoice: `pip install --no-deps clearvoice==0.1.2` (the image has it). Until then overlapped speech is only attenuated, not separated.                    |
+| Job `failed` with `server restarted before the job finished`                                     | Jobs are not resumed after a restart; submit the file again.                                                                                                                         |
+| Job result has `speakers` without `embedding`                                                    | `SPEAKERS_ENABLED=0`: the roster embeddings come from the service's speaker model. Enable it (with `HF_TOKEN`).                                                                      |
+| The first separation job is slow to start                                                        | BS-RoFormer (640 MB), MossFormer2 (670 MB) and Nemotron-3 (400 MB) download and load on first use (the `separation` model group).                                                    |
 
 ## Project layout
 
@@ -622,7 +694,7 @@ src/                         # import: audio_intel.*
 ├── align/                   # WhisperX CTCAligner
 ├── quality/                 # text normalization
 ├── diarization/             # pyannote + speaker merge/embeddings
-├── events/                  # PANNs AED
+├── events/                  # BEATs sound events (model code vendored in beats/)
 ├── jobs/                    # job store (SQLite), batch lane, separation job
 ├── separate/                # speaker separation pipeline (runs as a job)
 └── server/                  # FastAPI app
@@ -634,15 +706,17 @@ scripts/                     # setup / run / uninstall, smoke checks, eval scrip
 
 ```bash
 pip install -e .              # core: faster-whisper, decode
-pip install -e ".[server]"    # + FastAPI, pyannote, PANNs
+pip install -e ".[server]"    # + FastAPI, pyannote, torchaudio (BEATs)
 pip install -e ".[vad]"       # + silero-vad
-pip install -e ".[separate]"  # + audio-separator (BS-RoFormer), SpeechBrain (SepFormer, ECAPA)
-pip install -e ".[clearvoice]" # + ClearerVoice enhancement / super-resolution (optional)
+pip install -e ".[separate]"  # + audio-separator (BS-RoFormer), transformers (Nemotron-3), SpeechBrain
 pip install -e ".[all]"       # server + vad + separate
 pip install -e ".[dev]"       # pytest, ruff, pre-commit, separate-core (stub backends)
-# WhisperX pins pyannote.audio < 4 but its alignment never imports it, so it is installed
-# without deps (scripts/setup.* and the Dockerfile do this for you):
-pip install --no-deps whisperx==3.7.9 && pip install nltk pandas "transformers<5"
+# WhisperX pins pyannote.audio < 4 but its alignment never imports it, and ClearerVoice
+# (MossFormer2 for overlapped speech) pins numpy < 2 and old exact versions its MossFormer2
+# code does not need, so both are installed without deps (scripts/setup.* and the Dockerfile
+# do this for you):
+pip install --no-deps whisperx==3.7.9 clearvoice==0.1.2
+pip install nltk pandas "transformers>=5.18,<6"
 ```
 
 `pyproject.toml` is the only dependency list; the Dockerfile installs from it too.
@@ -718,8 +792,13 @@ Third-party libraries and pretrained models keep their own licenses and terms.
 In particular, pyannote checkpoints on Hugging Face
 (`pyannote/speaker-diarization-community-1`, CC-BY-4.0) are gated:
 accept their conditions and set `HF_TOKEN` before enabling diarization.
-Whisper, Silero VAD, WhisperX align models, PANNs / AudioSet assets, and the separation
-models (BS-RoFormer through audio-separator, SpeechBrain SepFormer / ECAPA, optional
-ClearerVoice) are downloaded
+The sound-event model is BEATs (Microsoft, MIT) fine-tuned on AudioSet strong labels
+(Google, CC BY 4.0) by [PretrainedSED](https://github.com/fschmid56/PretrainedSED) (MIT). Its
+inference code is vendored in `src/events/beats/` with those notices; its checkpoint
+`BEATs_strong_1.pt` is downloaded from the PretrainedSED release on first use, and that
+release states no licence of its own for the checkpoint.
+Whisper, Silero VAD, WhisperX align models, the sound-event checkpoint, and the separation
+models (BS-RoFormer through audio-separator, NVIDIA Nemotron-3 diarization, ClearerVoice
+MossFormer2, SpeechBrain SepFormer / ECAPA) are downloaded
 separately and are not redistributed in this repository; see
 [docs/separate/MODEL_SELECTION.md](docs/separate/MODEL_SELECTION.md#licenses).

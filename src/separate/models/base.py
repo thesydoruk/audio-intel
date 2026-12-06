@@ -73,10 +73,16 @@ class TargetSpeakerExtractor(ModelHandle):
         sample_rate: int,
         *,
         target_embedding: np.ndarray | None = None,
+        competing_embedding: np.ndarray | None = None,
         reference_audio: np.ndarray | None = None,
         reference_sample_rate: int | None = None,
     ) -> np.ndarray:
-        """Return target speaker waveform at self.sample_rate (typically 16 kHz)."""
+        """Return target speaker waveform at self.sample_rate (typically 16 kHz).
+
+        ``competing_embedding`` is the profile of the other speaker talking in the
+        region, when the caller knows it: an extractor that separates blindly uses
+        it to give its sources to both speakers together; the others ignore it.
+        """
 
 
 class SpeechEnhancer(ModelHandle):

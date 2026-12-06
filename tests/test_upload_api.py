@@ -123,6 +123,14 @@ class UploadApiTests(unittest.TestCase):
         self.assertEqual(self.spooled(), [])
         self.assertEqual(self.app_module.app.state.admission.held, 0)
 
+    def test_sound_event_overrides_reach_the_detector(self) -> None:
+        response = self.post({"sound_events": "true", "aed_smooth_s": "0.4", "aed_top_k": "3"})
+        self.assertEqual(response.status_code, 200, response.text)
+        overrides = self.transcriber.calls[0][1]["aed_overrides"]
+        self.assertEqual(overrides["smooth_s"], 0.4)
+        self.assertEqual(overrides["top_k"], 3)
+        self.assertIsNone(overrides["min_score"])
+
     def test_text_response_format(self) -> None:
         response = self.post({"response_format": "text"})
         self.assertEqual(response.status_code, 200)

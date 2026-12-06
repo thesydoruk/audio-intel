@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from typing import Any
 
 import numpy as np
 import soundfile as sf
@@ -11,6 +12,91 @@ from audio_intel.vad.regions import SpeechRegion
 
 # Silero VAD expects 512-sample frames at 16 kHz (32 ms).
 SILERO_WINDOW_SAMPLES = 512
+# The ONNX model also takes the last 64 samples of the previous frame.
+SILERO_CONTEXT_SAMPLES = 64
+_SILERO_ONNX_INPUTS = {"input", "state", "sr"}
+
+
+class SpeechEventTracker:
+    """Turn per-frame speech probabilities into start / end events.
+
+    The same rule as ``silero_vad.VADIterator``: speech starts at the first frame at or
+    above ``threshold`` and ends once the probability has stayed below
+    ``threshold - 0.15`` for ``min_silence_duration_ms``; both edges are padded by
+    ``speech_pad_ms``. Kept here so the probabilities can come straight from the ONNX
+    session, without a torch tensor per 32 ms frame.
+    """
+
+    def __init__(
+        self,
+        *,
+        threshold: float,
+        sample_rate: int,
+        min_silence_duration_ms: int,
+        speech_pad_ms: int,
+    ) -> None:
+        self.threshold = threshold
+        self.sample_rate = sample_rate
+        self.min_silence_samples = sample_rate * min_silence_duration_ms / 1000
+        self.speech_pad_samples = sample_rate * speech_pad_ms / 1000
+        self.triggered = False
+        self._temp_end = 0
+        self._current_sample = 0
+
+    def step(self, speech_prob: float, window_samples: int) -> dict[str, float] | None:
+        """Feed one frame's probability; returns ``{"start": s}`` / ``{"end": s}`` or ``None``."""
+        self._current_sample += window_samples
+
+        if speech_prob >= self.threshold and self._temp_end:
+            self._temp_end = 0
+
+        if speech_prob >= self.threshold and not self.triggered:
+            self.triggered = True
+            start = max(0, self._current_sample - self.speech_pad_samples - window_samples)
+            return {"start": round(start / self.sample_rate, 3)}
+
+        if speech_prob < self.threshold - 0.15 and self.triggered:
+            if not self._temp_end:
+                self._temp_end = self._current_sample
+            if self._current_sample - self._temp_end < self.min_silence_samples:
+                return None
+            end = self._temp_end + self.speech_pad_samples - window_samples
+            self._temp_end = 0
+            self.triggered = False
+            return {"end": round(end / self.sample_rate, 3)}
+
+        return None
+
+
+def silero_onnx_session(model: object) -> Any | None:
+    """The ONNX session of a Silero model that can be driven frame by frame, else ``None``."""
+    session = getattr(model, "session", None)
+    if session is None:
+        return None
+    try:
+        names = {item.name for item in session.get_inputs()}
+    except Exception:  # noqa: BLE001 — not an onnxruntime session
+        return None
+    return session if names == _SILERO_ONNX_INPUTS else None
+
+
+def iter_onnx_speech_probs(
+    session: Any, windows: Iterable[np.ndarray], *, sample_rate: int
+) -> Iterator[float]:
+    """Speech probability of each 512-sample frame, straight from the ONNX session.
+
+    Feeds the model what ``silero_vad``'s wrapper feeds it (the frame after the last 64
+    samples of the previous one, the recurrent state carried over), so the numbers are
+    the same; only the torch tensors around every call are gone.
+    """
+    state = np.zeros((2, 1, 128), dtype=np.float32)
+    frame = np.zeros((1, SILERO_CONTEXT_SAMPLES + SILERO_WINDOW_SAMPLES), dtype=np.float32)
+    rate = np.array(sample_rate, dtype=np.int64)
+    for window in windows:
+        frame[0, SILERO_CONTEXT_SAMPLES:] = window
+        out, state = session.run(None, {"input": frame, "state": state, "sr": rate})
+        frame[0, :SILERO_CONTEXT_SAMPLES] = frame[0, -SILERO_CONTEXT_SAMPLES:]
+        yield float(np.asarray(out).reshape(-1)[0])
 
 
 def total_samples_from_duration(duration_s: float, sample_rate: int) -> int:

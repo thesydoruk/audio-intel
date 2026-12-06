@@ -15,8 +15,9 @@ Use the [local Python install](../README.md#local-python) from the README:
 .\scripts\setup.ps1
 ```
 
-`setup` creates `.venv`, installs `.[all,dev]` plus WhisperX alignment (without its
-dependencies, since it pins `pyannote.audio < 4`), copies `.env.example` → `.env`, and
+`setup` creates `.venv`, installs `.[all,dev]` plus WhisperX alignment and ClearerVoice
+(both without their dependencies: WhisperX pins `pyannote.audio < 4`, ClearerVoice
+`numpy < 2`), copies `.env.example` → `.env`, and
 registers the pre-commit hook. `scripts/uninstall.sh` / `uninstall.ps1` undoes it.
 
 Manual equivalent:
@@ -25,7 +26,8 @@ Manual equivalent:
 python -m venv .venv
 source .venv/bin/activate          # Windows: .\.venv\Scripts\Activate.ps1
 pip install -e ".[all,dev]"
-pip install --no-deps whisperx==3.7.9 && pip install nltk pandas "transformers<5"
+pip install --no-deps whisperx==3.7.9 clearvoice==0.1.2
+pip install nltk pandas "transformers>=5.18,<6"
 pre-commit install
 cp .env.example .env
 ```
@@ -45,7 +47,7 @@ Hooks on each commit:
 - **ruff** — lint (`--fix`) and format for `*.py`
 - **mdformat** — format `*.md`
 
-Unit tests mock model loads and do not download Whisper, pyannote, PANNs, BS-RoFormer
+Unit tests mock model loads and do not download Whisper, pyannote, BEATs, BS-RoFormer
 or SpeechBrain weights; the separation tests run on stub backends. Work on the
 separation pipeline is described in
 [docs/separate/DEVELOPMENT.md](../docs/separate/DEVELOPMENT.md). Do not commit `.env`, tokens, audio fixtures, or cache directories

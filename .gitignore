@@ -15,11 +15,10 @@ venv/
 *.mp3
 *.mp4
 *.log
-.panns_data/
 data/whisper/*
 !data/whisper/.gitkeep
-data/panns/*
-!data/panns/.gitkeep
+# model cache of versions before 3.0.0
+data/panns/
 data/jobs/*
 !data/jobs/.gitkeep
 .env

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import sys
 import unittest
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
+
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -171,6 +174,101 @@ class AlignmentBridgeTest(unittest.TestCase):
         self.assertTrue(merged[0]["alignment_failed"])
 
 
+class SentencesStayInTheirSegmentTest(unittest.TestCase):
+    """A segment with several sentences comes back as one segment with all its words."""
+
+    DICTIONARY = {"<pad>": 0, "|": 1, "a": 2, "b": 3, "h": 4, "i": 5}
+
+    class _Splitter:
+        @staticmethod
+        def span_tokenize(text: str) -> list[tuple[int, int]]:
+            spans, start = [], 0
+            for index, char in enumerate(text):
+                if char == ".":
+                    spans.append((start, index + 1))
+                    start = index + 2
+            return spans
+
+    @staticmethod
+    def _emission(symbols: list[int]) -> np.ndarray:
+        probs = np.full((len(symbols), 6), 0.02, dtype=np.float32)
+        for frame, symbol in enumerate(symbols):
+            probs[frame, symbol] = 0.9
+        return np.log(probs)
+
+    def test_two_sentences_then_another_segment(self) -> None:
+        aligner = CTCAligner(AlignmentConfig(), language="en", device="cpu")
+        wx_segments = [
+            {"start": 0.0, "end": 0.2, "text": "Hi. Ab."},
+            {"start": 0.2, "end": 0.3, "text": "Ba."},
+        ]
+        emissions = {
+            # frames:        h  i  -  |  a  -  b  -  -  -
+            0: self._emission([4, 5, 0, 1, 2, 0, 3, 0, 0, 0]),
+            # frames:        b  -  a  -  -
+            1: self._emission([3, 0, 2, 0, 0]),
+        }
+        metadata = {"dictionary": self.DICTIONARY, "language": "en", "type": "torchaudio"}
+        with (
+            mock.patch.object(aligner, "_emissions", return_value=emissions),
+            mock.patch.object(aligner, "_sentence_splitter", return_value=self._Splitter()),
+        ):
+            aligned = aligner._align(wx_segments, object(), metadata, None, nullcontext)
+
+        self.assertEqual([seg["text"] for seg in aligned], ["Hi. Ab.", "Ba."])
+        self.assertEqual([w["word"] for w in aligned[0]["words"]], ["Hi.", "Ab."])
+        self.assertEqual([w["word"] for w in aligned[1]["words"]], ["Ba."])
+
+        original = [
+            SpeechSegment(
+                id=index,
+                start=seg["start"],
+                end=seg["end"],
+                text=seg["text"],
+                avg_logprob=-0.2,
+                no_speech_prob=0.0,
+                compression_ratio=1.0,
+            )
+            for index, seg in enumerate(wx_segments)
+        ]
+        mapped = aligner._map_aligned_segments(original, aligned)
+        self.assertEqual([seg.text for seg in mapped], ["Hi. Ab.", "Ba."])
+        # The first segment ends with its last sentence, not its first.
+        self.assertEqual(mapped[0].end, mapped[0].words[-1].end)
+        self.assertGreater(mapped[0].end, 0.1)
+        self.assertGreaterEqual(mapped[1].start, 0.2)
+
+
+class SegmentPastTheAudioTest(unittest.TestCase):
+    """A segment Whisper ends after the audio keeps its word times inside the audio."""
+
+    DICTIONARY = {"<pad>": 0, "|": 1, "a": 2, "b": 3}
+
+    def test_word_times_are_not_stretched_over_the_missing_audio(self) -> None:
+        aligner = CTCAligner(AlignmentConfig(), language="en", device="cpu")
+        # 0.2 s of audio, ten 20 ms frames; Whisper says the segment runs to 0.4 s.
+        audio = np.zeros(3200, dtype=np.float32)
+        probs = np.full((10, 4), 0.02, dtype=np.float32)
+        # frames:                    a  -  -  -  |  -  b  -  -  -
+        for frame, symbol in enumerate([2, 0, 0, 0, 1, 0, 3, 0, 0, 0]):
+            probs[frame, symbol] = 0.9
+        metadata = {"dictionary": self.DICTIONARY, "language": "en", "type": "torchaudio"}
+        splitter = mock.Mock()
+        splitter.span_tokenize.return_value = [(0, 3)]
+        with (
+            mock.patch.object(aligner, "_emissions", return_value={0: np.log(probs)}),
+            mock.patch.object(aligner, "_sentence_splitter", return_value=splitter),
+        ):
+            (aligned,) = aligner._align(
+                [{"start": 0.0, "end": 0.4, "text": "a b"}], object(), metadata, audio, nullcontext
+            )
+
+        words = aligned["words"]
+        self.assertEqual([w["word"] for w in words], ["a", "b"])
+        self.assertEqual(words[1]["start"], 0.12)  # frame 6 of 20 ms frames, not of 40 ms ones
+        self.assertLessEqual(aligned["end"], 0.2)
+
+
 class MapAlignedSegmentsTest(unittest.TestCase):
     def setUp(self) -> None:
         self.aligner = CTCAligner(AlignmentConfig(), language="en", device="cpu")
@@ -256,6 +354,51 @@ class ApplyAlignmentPerLanguageTest(unittest.TestCase):
         self.assertEqual({lang for lang, _ in calls}, {"uk", "en"})
         self.assertEqual(updated[0]["text"], "привіт")
         self.assertEqual(updated[1]["text"], "hello")
+
+    def test_word_edges_follow_the_sound_of_the_chunk(self) -> None:
+        """The CTC model's edges sit inside the word; the response has where it sounds."""
+        import numpy as np
+        from audio_intel.audio.chunking import Chunk
+
+        cfg = replace(load_config(), alignment_enabled=True, alignment_language="en")
+        with (
+            mock.patch("audio_intel.transcribe.service.WhisperEngine"),
+            mock.patch("audio_intel.transcribe.service.VadPipeline"),
+            mock.patch("audio_intel.transcribe.service.AudioEventDetector"),
+            mock.patch("audio_intel.transcribe.service.SpeakerDiarizer"),
+            mock.patch("audio_intel.transcribe.service.SpeakerEmbedder"),
+            mock.patch("audio_intel.align.CTCAligner"),
+        ):
+            transcriber = Transcriber(cfg)
+
+        # The chunk starts 10 s into the file: 0.5 s of silence, 1 s of voice, 0.5 s of silence.
+        rate = 16000
+        tone = 0.5 * np.sin(2 * np.pi * 200 * np.arange(rate) / rate)
+        audio = np.concatenate([np.zeros(rate // 2), tone, np.zeros(rate // 2)]).astype(np.float32)
+        media = mock.MagicMock()
+        media.whisper_path = "whisper.wav"
+        media.read_whisper_window.return_value = audio
+        speech = [{"kind": "speech", "start": 10.4, "end": 11.6, "text": "hello there"}]
+
+        def fake_align(language: str, subset: list[dict], **_kwargs):
+            words = [
+                {"word": "hello", "start": 10.6, "end": 10.9, "probability": 0.9},
+                {"word": "there", "start": 11.0, "end": 11.4, "probability": 0.9},
+            ]
+            merged = [{**subset[0], "start": 10.6, "end": 11.4, "words": words}]
+            return merged, 0, "2026-01-01T00:00:00+00:00"
+
+        with mock.patch.object(transcriber, "_align_segment_subset", side_effect=fake_align):
+            updated, _meta = transcriber._apply_alignment(
+                media, speech, ["en"], 12.0, None, chunks=[Chunk(10.0, 12.0)]
+            )
+
+        hello, there = updated[0]["words"]
+        self.assertAlmostEqual(hello["start"], 10.5, places=2)
+        self.assertEqual(hello["end"], 11.0)
+        self.assertEqual(there["start"], 11.0)
+        self.assertAlmostEqual(there["end"], 11.5, places=2)
+        self.assertEqual((updated[0]["start"], updated[0]["end"]), (hello["start"], there["end"]))
 
 
 class AlignedConfidenceTest(unittest.TestCase):

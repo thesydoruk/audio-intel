@@ -6,6 +6,8 @@ objects that fit Whisper's ``max_chunk_s`` window with padding.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from audio_intel.audio.chunking import Chunk, build_chunks
 from audio_intel.audio.decode import SAMPLE_RATE
 from audio_intel.config import Config, VADConfig
@@ -41,6 +43,26 @@ def cap_region_duration(
             capped.append(SpeechRegion(start=start, end=end))
             start = end
     return capped
+
+
+def regions_from_spans(
+    spans: Iterable[tuple[float, float]],
+    duration_s: float,
+) -> list[SpeechRegion]:
+    """Speech regions from spans a caller already knows (diarized turns of a speaker track).
+
+    Sorted, cut to the audio, empty ones dropped, overlapping or touching ones joined.
+    """
+    regions: list[SpeechRegion] = []
+    for start, end in sorted((float(s), float(e)) for s, e in spans):
+        start, end = max(0.0, start), min(float(duration_s), end)
+        if end <= start:
+            continue
+        if regions and start <= regions[-1].end:
+            regions[-1] = SpeechRegion(regions[-1].start, max(regions[-1].end, end))
+        else:
+            regions.append(SpeechRegion(start, end))
+    return regions
 
 
 def regions_to_vad_samples(
@@ -126,6 +148,21 @@ class VadPipeline:
             cfg.max_chunk_s,
             duration_s=duration_s,
         )
+        return self._chunks_for_server(regions, duration_s, cfg)
+
+    def chunks_from_spans(
+        self,
+        spans: Iterable[tuple[float, float]],
+        duration_s: float,
+        cfg: Config,
+    ) -> list[Chunk]:
+        """The HTTP path without the detector: the caller's speech spans → chunks."""
+        regions = cap_region_duration(regions_from_spans(spans, duration_s), cfg.max_chunk_s)
+        return self._chunks_for_server(regions, duration_s, cfg)
+
+    def _chunks_for_server(
+        self, regions: list[SpeechRegion], duration_s: float, cfg: Config
+    ) -> list[Chunk]:
         return self.build_chunks(
             regions,
             duration_s,
