@@ -14,6 +14,9 @@ Separation runs inside the service as a background job: send the file to
 `POST /v1/audio/transcriptions` with `separate=true`, and the job separates the recording,
 then runs Whisper on every speaker track (see
 [the README](../../README.md#post-v1audiotranscriptions-with-separatetrue) for the job API).
+Whisper is shown the speaker's diarized turns, not what a speech detector finds on the track:
+a track is silence outside the turns, and the detector passes over some voices (a child's
+shout, a two-word reply) that the diarizer did give a turn.
 There is no standalone command-line entry point.
 
 ## Quick start

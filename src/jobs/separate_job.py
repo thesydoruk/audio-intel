@@ -11,7 +11,8 @@ Stages, each a checkpoint for cancellation:
    priority, so interactive requests get the card at the next stage boundary.
 2. ``transcribing`` — Whisper on every speaker track separately, speaker known
    before decoding, no diarization. Music is gone from the track, so the
-   hallucination filter has less to do.
+   hallucination filter has less to do. The speaker's diarized turns are the
+   speech regions of the track, so the speech detector is not asked.
 3. ``embedding``    — the service's speaker vectors for the roster, from each
    speaker's own track, in the same space as the service's stored voices.
 4. ``sound_events`` — BEATs on the background stem: effects without voices.
@@ -152,7 +153,15 @@ def run_separation_job(
             f"transcribing {index + 1}/{len(speakers)}", 0.2 + 0.6 * index / max(1, len(speakers))
         )
         track = Path(sep.speaker_files[speaker])
-        result = transcriber.transcribe_batch(str(track), override_language=language, align=align)
+        # The track is silence outside the speaker's turns, so the turns say where the
+        # speech is: a speech detector would only miss some of it (a child's shout, a
+        # short reply) and Whisper would never be shown those turns.
+        result = transcriber.transcribe_batch(
+            str(track),
+            override_language=language,
+            align=align,
+            speech_spans=_speaker_spans(sep, speaker) or None,
+        )
         for seg in result["segments"]:
             if seg.get("kind") == "speech":
                 seg["speaker_id"] = speaker

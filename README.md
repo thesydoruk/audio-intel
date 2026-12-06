@@ -609,6 +609,11 @@ separate=true → JOBS_DIR/<id>/ → batch lane (BATCH_CONCURRENT_JOBS)
    extra models; they form the `separation` model group.
 1. **Transcribe each track** with the same Whisper as interactive requests. The speaker is
    known before decoding, and with the music gone the hallucination filter has less to do.
+   Where the speech is on a track is known too: it is the speaker's diarized turns, the rest
+   is silence. So the speech detector (Silero) is not asked for a track, and Whisper is shown
+   every turn, a shout or a two-word reply the detector would pass over included. A word
+   Whisper times inside the silence is put back into the turn it belongs to before the
+   hallucination filter looks at the segment.
 1. **Embed** each speaker from their own track, in the same space as `/v1/speakers/embed`.
 1. **Sound events** (with `sound_events=true`) run BEATs on the background track.
 

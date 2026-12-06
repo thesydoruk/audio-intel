@@ -7,10 +7,15 @@ serializes them for the HTTP timeline, and merges CTC-aligned words back in.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Any
 
 from audio_intel.quality.normalization import normalize_segment_text
 from audio_intel.types import SpeechSegment, Word
+
+# place_words_in_speech: the least time a moved word is given before the word in place
+# has to share its own.
+_MIN_WORD_S = 0.05
 
 
 def logprob_to_confidence(logprob: float | None) -> float:
@@ -104,6 +109,79 @@ def speech_segment_to_timeline_dict(seg: SpeechSegment) -> dict[str, Any]:
     if seg.alignment_failed:
         payload["alignment_failed"] = True
     return payload
+
+
+def place_words_in_speech(
+    seg: dict[str, Any],
+    spans: Sequence[tuple[float, float]],
+    *,
+    tolerance_s: float = 0.0,
+) -> dict[str, Any]:
+    """Move the words Whisper timed outside the speech back to the speech they belong to.
+
+    Only for audio whose speech spans are known for certain (a speaker track of a
+    separation: digital silence outside the speaker's turns). Whisper takes word times
+    from its attention, and next to a long silence it can time the first words of a
+    line seconds early, inside the silence; the segment, which runs from its first
+    word to its last, then covers mostly silence and reads as a hallucination.
+
+    A word is in speech when it touches a span widened by ``tolerance_s`` (a track
+    holds each turn with a little audio around it). Words before the first word in
+    speech are spread from the start of that word's span to the word; words after the
+    last one in speech from that word to the end of its span. A first word that only
+    reaches into its span from far before it is cut at the widened span's edge, and so
+    is a last word that runs on after its span. A segment with no word in speech is
+    returned as it is, and so is one with nothing to move.
+    """
+    words = seg.get("words")
+    if not words or not spans:
+        return seg
+    widened = [(float(start) - tolerance_s, float(end) + tolerance_s) for start, end in spans]
+
+    def homes(word: dict[str, Any]) -> list[int]:
+        return [
+            index
+            for index, (start, end) in enumerate(widened)
+            if float(word["end"]) > start and float(word["start"]) < end
+        ]
+
+    found = [homes(word) for word in words]
+    placed = [index for index, spans_of_word in enumerate(found) if spans_of_word]
+    if not placed:
+        return seg
+
+    first, last = placed[0], placed[-1]
+    moved = [dict(word) for word in words]
+    if first > 0:
+        stray, kept = moved[:first], moved[first]
+        low = float(spans[found[first][0]][0])
+        high = max(low, float(kept["start"]))
+        if high - low < _MIN_WORD_S * len(stray):
+            # No room in front of the word in place: it shares its own time with them.
+            stray, high = [*stray, kept], max(high, float(kept["end"]))
+        _spread_words(stray, low, high)
+    elif len(found[0]) == 1:
+        moved[0]["start"] = round(max(float(moved[0]["start"]), widened[found[0][0]][0]), 3)
+    if last < len(words) - 1:
+        stray, kept = moved[last + 1 :], moved[last]
+        high = float(spans[found[last][-1]][1])
+        low = min(high, float(kept["end"]))
+        if high - low < _MIN_WORD_S * len(stray):
+            stray, low = [kept, *stray], min(low, float(kept["start"]))
+        _spread_words(stray, low, high)
+    elif len(found[-1]) == 1:
+        moved[-1]["end"] = round(min(float(moved[-1]["end"]), widened[found[-1][0]][1]), 3)
+    if moved == words:
+        return seg
+    return {**seg, "words": moved, "start": moved[0]["start"], "end": moved[-1]["end"]}
+
+
+def _spread_words(words: list[dict[str, Any]], low: float, high: float) -> None:
+    """Lay ``words`` evenly over ``[low, high]``, in their order."""
+    step = (high - low) / len(words)
+    for index, word in enumerate(words):
+        word["start"] = round(low + step * index, 3)
+        word["end"] = round(low + step * (index + 1), 3)
 
 
 def speech_dicts_to_segments(speech_segments: list[dict]) -> list[SpeechSegment]:

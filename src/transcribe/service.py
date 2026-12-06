@@ -48,7 +48,11 @@ from audio_intel.transcribe.alignment import (
 )
 from audio_intel.transcribe.engine import WhisperEngine, WhisperRuntime
 from audio_intel.transcribe.hallucination import HallucinationConfig, filter_segments
-from audio_intel.transcribe.segments import overall_confidence, speech_segment_to_timeline_dict
+from audio_intel.transcribe.segments import (
+    overall_confidence,
+    place_words_in_speech,
+    speech_segment_to_timeline_dict,
+)
 from audio_intel.vad.pipeline import VadPipeline
 
 log = logging.getLogger("audio-intel")
@@ -261,10 +265,22 @@ class Transcriber:
         override_language: str | None = None,
         align: bool = False,
         priority: int = 1,
+        speech_spans: list[tuple[float, float]] | None = None,
     ) -> dict:
-        """Transcribe one file from the batch lane: no request slot, batch priority."""
+        """Transcribe one file from the batch lane: no request slot, batch priority.
+
+        ``speech_spans`` says where the speech is when the caller knows (the diarized
+        turns of a separated speaker track); the detector is then not asked.
+        """
         self._priority_local.priority = priority
-        return self._run(path, override_language, align=align, diarize=False, sound_events=False)
+        return self._run(
+            path,
+            override_language,
+            align=align,
+            diarize=False,
+            sound_events=False,
+            speech_spans=speech_spans,
+        )
 
     def detect_sounds_file(self, path: str, *, priority: int = 1) -> list[dict]:
         """Sound events of one file (a background stem) from the batch lane."""
@@ -372,6 +388,7 @@ class Transcriber:
         sound_events: bool = False,
         aed_overrides: dict | None = None,
         aed_debug_top_n: int = 0,
+        speech_spans: list[tuple[float, float]] | None = None,
     ) -> dict:
         cfg = self.cfg
         language = override_language or cfg.forced_language
@@ -390,11 +407,15 @@ class Transcriber:
                 sound_events,
             )
 
-            chunks = self._vad.prepare_chunks_for_server(
-                media.whisper_path,
-                media.duration_s,
-                cfg,
-            )
+            known_speech = speech_spans is not None
+            if known_speech:
+                chunks = self._vad.chunks_from_spans(speech_spans, media.duration_s, cfg)
+            else:
+                chunks = self._vad.prepare_chunks_for_server(
+                    media.whisper_path,
+                    media.duration_s,
+                    cfg,
+                )
             if not chunks:
                 detected_sound_events: list[dict] = []
                 aed_debug: list[dict] = []
@@ -423,7 +444,8 @@ class Transcriber:
                 return result
 
             log.info(
-                "VAD produced %d chunks (whisper workers=%d)",
+                "%s produced %d chunks (whisper workers=%d)",
+                "Known speech spans" if known_speech else "VAD",
                 len(chunks),
                 cfg.whisper_parallel_workers,
             )
@@ -435,6 +457,7 @@ class Transcriber:
                 chunks,
                 language,
                 word_timestamps=not want_ctc,
+                known_speech=known_speech,
             )
             log.info(
                 "Whisper finished in %.1fs: %d speech segments (%d dropped as hallucinated), "
@@ -528,11 +551,13 @@ class Transcriber:
         language: str | None,
         *,
         word_timestamps: bool = True,
+        known_speech: bool = False,
     ) -> tuple[list[dict], list[str], list[str], list[dict]]:
         """Transcribe all VAD chunks, using parallel model copies when configured.
 
         Returns kept speech segments, their text parts, the languages seen, and
-        the segments the hallucination filter dropped.
+        the segments the hallucination filter dropped. ``known_speech``: the chunks'
+        speech regions are the caller's own, not the detector's guess.
         """
         if not chunks:
             return [], [], [], []
@@ -550,6 +575,7 @@ class Transcriber:
                         media,
                         language,
                         word_timestamps=word_timestamps,
+                        known_speech=known_speech,
                     )
                 )
                 is not None
@@ -572,6 +598,7 @@ class Transcriber:
                         media,
                         language,
                         word_timestamps=word_timestamps,
+                        known_speech=known_speech,
                     )
                     for chunk_index, chunk in jobs
                 ]
@@ -592,6 +619,7 @@ class Transcriber:
         language: str | None,
         *,
         word_timestamps: bool = True,
+        known_speech: bool = False,
     ) -> _ChunkTranscription | None:
         """Run faster-whisper on one contiguous VAD chunk."""
         clip = media.read_whisper_window(chunk.start, chunk.end)
@@ -613,9 +641,17 @@ class Transcriber:
             del clip
 
         chunk_segments = [speech_segment_to_timeline_dict(seg) for seg in transcription.segments]
+        speech_spans = _chunk_speech_spans(chunk)
+        if known_speech:
+            # Outside these spans the audio is silence for certain, so a word timed
+            # there is mistimed: put it back before the segment is judged by its span.
+            chunk_segments = [
+                place_words_in_speech(seg, speech_spans, tolerance_s=self.cfg.chunk_pad_s)
+                for seg in chunk_segments
+            ]
         chunk_segments, dropped = filter_segments(
             chunk_segments,
-            speech_spans=_chunk_speech_spans(chunk),
+            speech_spans=speech_spans,
             audio_end=chunk.end,
             cfg=self._hallucination,
         )
