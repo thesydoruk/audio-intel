@@ -64,11 +64,13 @@ The service side lives in `src/jobs/`:
 
 ```text
 src/jobs/
-  store.py          SQLite rows + one directory per job under JOBS_DIR; TTL janitor; orphans fail on start
+  store.py          SQLite rows (WAL, separate read connection) + one directory per job under JOBS_DIR;
+                    orphans fail on start
   lane.py           bounded worker pool (BATCH_CONCURRENT_JOBS, BATCH_QUEUE_MAX)
   separate_job.py   SeparationEngine (config overrides, the `separation` model group) and the job stages:
                     separating → transcribing → embedding → sound_events → finishing
-  service.py        what the HTTP layer calls: submit, get, files, cancel/delete, purge
+  service.py        what the HTTP layer calls (from worker threads): submit, render (poll body + ETag),
+                    files, cancel/delete; a janitor thread purges expired jobs every minute
 ```
 
 `SeparationEngine.build_config` overrides `default.yaml` (plus `SEPARATE_CONFIG`) for the service:

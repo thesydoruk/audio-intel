@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import threading
@@ -175,6 +176,13 @@ class JobServiceTests(unittest.TestCase):
                 self.assertIsNotNone(service.file_path(job.id, name))
                 self.assertIsNone(service.file_path(job.id, "../jobs.sqlite"))
                 self.assertEqual(service.snapshot()["batch"]["jobs"], {"done": 1})
+                # The rendered poll body is the same document, spliced without a parse.
+                raw, etag = service.render(job.id)
+                self.assertEqual(json.loads(raw), body)
+                self.assertEqual(service.render(job.id, etag), (None, etag))
+                self.assertEqual(service.render(job.id, f'W/"other", {etag}'), (None, etag))
+                self.assertIsNotNone(service.render(job.id, 'W/"other"')[0])
+                self.assertIsNone(service.render("nope"))
                 self.assertTrue(service.cancel_or_delete(job.id))
                 self.assertIsNone(service.get(job.id))
             finally:

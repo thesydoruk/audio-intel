@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import sys
 import tempfile
 import unittest
@@ -30,7 +31,11 @@ class FakeJobs:
         self.root = root
         self.submitted: list[tuple[str, dict]] = []
         self.busy = False
+        self.room = True
         self.deleted: list[str] = []
+
+    def has_room(self):
+        return self.room
 
     def submit_separation(self, upload_path, filename, params):
         if self.busy:
@@ -43,6 +48,15 @@ class FakeJobs:
         if job_id != "job1":
             return None
         return {"id": "job1", "status": "done", "result": {"tracks": {"speakers": {}}}}
+
+    def render(self, job_id, if_none_match=None):
+        body = self.get(job_id)
+        if body is None:
+            return None
+        etag = 'W/"v1"'
+        if if_none_match == etag:
+            return None, etag
+        return json.dumps(body).encode(), etag
 
     def list(self, limit=50):
         return [{"id": "job1", "status": "done"}]
@@ -111,9 +125,23 @@ class JobsApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.headers["retry-after"], "30")
 
+    def test_full_queue_answers_503_before_the_file_is_stored(self) -> None:
+        self.jobs.room = False
+        response = self.client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("clip.wav", b"RIFF....", "audio/wav")},
+            data={"separate": "true"},
+        )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers["retry-after"], "30")
+
     def test_job_read_file_and_delete(self) -> None:
         (self.root / "speaker_00_48k.wav").write_bytes(b"RIFF")
-        self.assertEqual(self.client.get("/v1/jobs/job1").json()["status"], "done")
+        first = self.client.get("/v1/jobs/job1")
+        self.assertEqual(first.json()["status"], "done")
+        self.assertEqual(first.headers["etag"], 'W/"v1"')
+        again = self.client.get("/v1/jobs/job1", headers={"If-None-Match": 'W/"v1"'})
+        self.assertEqual((again.status_code, again.content), (304, b""))
         self.assertEqual(self.client.get("/v1/jobs/nope").status_code, 404)
         self.assertEqual(self.client.get("/v1/jobs").json()["jobs"][0]["id"], "job1")
         got = self.client.get("/v1/jobs/job1/files/speaker_00_48k.wav")

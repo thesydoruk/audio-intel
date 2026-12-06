@@ -1,8 +1,10 @@
 """Job rows in SQLite and one directory per job for its input, outputs and result.
 
 SQLite rather than memory so finished results survive a restart (the files do
-anyway) and a client that comes back later still finds its job. One
-connection guarded by a lock is plenty: a handful of rows change per minute.
+anyway) and a client that comes back later still finds its job. A handful of
+rows change per minute, but clients poll them far more often than that: the
+database runs in WAL mode with one connection that writes and another that only
+reads, so a poll never waits behind a commit.
 """
 
 from __future__ import annotations
@@ -67,9 +69,15 @@ class JobStore:
         self.result_ttl_s = max(60.0, float(result_ttl_s))
         self._clock = clock
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(self.root / "jobs.sqlite", check_same_thread=False)
+        self._conn = sqlite3.connect(
+            self.root / "jobs.sqlite", check_same_thread=False, timeout=30.0
+        )
         self._conn.row_factory = sqlite3.Row
         with self._lock:
+            # WAL lets the read connection see the last commit while a write is
+            # in progress; NORMAL is durable across a process crash in WAL mode.
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute(
                 "CREATE TABLE IF NOT EXISTS jobs ("
                 " id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL,"
@@ -78,6 +86,11 @@ class JobStore:
                 " params TEXT NOT NULL, input_name TEXT NOT NULL, error TEXT)"
             )
             self._conn.commit()
+        self._read_lock = threading.Lock()
+        self._reader = sqlite3.connect(
+            self.root / "jobs.sqlite", check_same_thread=False, timeout=30.0
+        )
+        self._reader.row_factory = sqlite3.Row
         # Rows left "running" by a crash will never finish: say so.
         self._fail_orphans()
 
@@ -134,20 +147,20 @@ class JobStore:
         return self.get(job_id)  # type: ignore[return-value]
 
     def get(self, job_id: str) -> Job | None:
-        with self._lock:
-            row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        with self._read_lock:
+            row = self._reader.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         return self._row_to_job(row) if row else None
 
     def list(self, limit: int = 50) -> list[Job]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_lock:
+            rows = self._reader.execute(
                 "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (int(limit),)
             ).fetchall()
         return [self._row_to_job(r) for r in rows]
 
     def counts(self) -> dict[str, int]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_lock:
+            rows = self._reader.execute(
                 "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"
             ).fetchall()
         return {r["status"]: int(r["n"]) for r in rows}
@@ -192,15 +205,23 @@ class JobStore:
             self._conn.commit()
 
     def write_result(self, job_id: str, result: dict[str, Any]) -> Path:
+        # Written aside and renamed, so a poll never reads half a result.
         path = self.result_path(job_id)
-        path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
         return path
 
     def read_result(self, job_id: str) -> dict[str, Any] | None:
-        path = self.result_path(job_id)
-        if not path.exists():
+        raw = self.read_result_bytes(job_id)
+        return None if raw is None else json.loads(raw)
+
+    def read_result_bytes(self, job_id: str) -> bytes | None:
+        """The stored result JSON as written, for serving without a parse."""
+        try:
+            return self.result_path(job_id).read_bytes()
+        except FileNotFoundError:
             return None
-        return json.loads(path.read_text(encoding="utf-8"))
 
     def delete(self, job_id: str) -> bool:
         with self._lock:
@@ -223,6 +244,8 @@ class JobStore:
         return ids
 
     def close(self) -> None:
+        with self._read_lock:
+            self._reader.close()
         with self._lock:
             self._conn.close()
 
