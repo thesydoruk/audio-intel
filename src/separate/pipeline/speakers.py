@@ -7,8 +7,9 @@ of which may depend on a voice sample or a cast list from outside:
   that label talks **alone** (:func:`solo_vectors`). A turn that touches an
   overlap holds two voices, and a profile averaged from it is close to both
   sources of the separator, so the choice between them is a coin toss;
-- a clean set of labels (:func:`clean_labels`): a diarizer that labels frame by
-  frame leaves short spurious labels and now and then splits one voice in two.
+- a clean set of labels (:func:`clean_labels`, then :func:`one_voice_overlaps`
+  for a short take): a diarizer that labels frame by frame leaves short spurious
+  labels and now and then splits one voice in two.
 
 Everything here works on 10 ms frames of the 16 kHz analysis signal.
 """
@@ -23,6 +24,7 @@ from audio_intel.separate.types import DiarizationSegment, TimeSpan
 FRAME_S = 0.01
 
 Embed = Callable[[np.ndarray], np.ndarray]
+Separate = Callable[[np.ndarray], "np.ndarray | None"]
 
 
 def unit(vector: np.ndarray) -> np.ndarray:
@@ -240,6 +242,83 @@ def clean_labels(
     if not mapping:
         return segments, []
     return rename_labels(segments, mapping), merges
+
+
+def one_voice_overlaps(
+    audio: np.ndarray,
+    sample_rate: int,
+    segments: list[DiarizationSegment],
+    separate: Separate,
+    *,
+    min_label_s: float = 2.0,
+    max_weak_share: float = 0.02,
+    min_overlap_s: float = 0.2,
+    min_overlap_part: float = 1 / 3,
+    pad_s: float = 0.5,
+    max_seconds: float = 30.0,
+) -> tuple[list[DiarizationSegment], list[dict[str, object]]]:
+    """Join two labels whose shared frames hold one voice, in a take too short for profiles.
+
+    Where no label reaches ``min_label_s`` (a bark, a short reply) :func:`clean_labels`
+    has no long label to merge into and no profile to compare, so a voice the diarizer
+    split in two stays two speakers. The frames the two labels share tell one voice from
+    two without any profile: a two-source separator run on the take leaves one source
+    nearly silent there when only one voice talks. If the labels share at least
+    ``min_overlap_s`` and at least ``min_overlap_part`` of the shorter label's speech, and
+    the separator's weaker source holds less than ``max_weak_share`` of the energy there,
+    they are one voice: the shorter label joins the longer.
+
+    Only a take with exactly two labels is judged. With three or more voices the two
+    sources of the separator do not stand for two voices, and a recording with a label of
+    ``min_label_s`` or more is left to the cleanup's own rules. Two labels that only hand
+    over to each other (no shared frames) are left as they are: the separator puts
+    consecutive voices in one source, so it cannot tell them apart.
+
+    ``separate`` gets the analysis signal from ``pad_s`` before the first turn to ``pad_s``
+    after the last (at most ``max_seconds``) and returns its sources ``(n_src, T)``, or None
+    when there is no separator to ask. It is called only once everything else holds, so a
+    recording this rule does not apply to never loads the separator for it.
+    Returns the segments and the merge: ``{"from", "into", "reason": "one_voice",
+    "weak_share"}``.
+    """
+    if max_weak_share <= 0 or len({s.local_speaker for s in segments}) != 2:
+        return segments, []
+    hop = int(round(FRAME_S * sample_rate))
+    activity = label_activity(segments, len(audio) // hop + 1)
+    (a, mask_a), (b, mask_b) = sorted(activity.items())
+    seconds_a, seconds_b = float(mask_a.sum()) * FRAME_S, float(mask_b.sum()) * FRAME_S
+    both = mask_a & mask_b
+    shared = float(both.sum()) * FRAME_S
+    if (
+        max(seconds_a, seconds_b) >= min_label_s
+        or shared < min_overlap_s
+        or shared < min_overlap_part * min(seconds_a, seconds_b)
+    ):
+        return segments, []
+    talking = mask_a | mask_b
+    pad = int(round(pad_s / FRAME_S))
+    first = max(0, int(np.argmax(talking)) - pad)
+    last = min(len(talking), len(talking) - int(np.argmax(talking[::-1])) + pad)
+    if (last - first) * FRAME_S > max_seconds:
+        return segments, []
+    separated = separate(audio[first * hop : last * hop])
+    if separated is None:
+        return segments, []
+    sources = np.asarray(separated, dtype=np.float64)
+    if sources.ndim != 2 or sources.shape[0] < 2:
+        return segments, []
+    frames = min(sources.shape[1] // hop, last - first)
+    energy = (sources[:, : frames * hop].reshape(len(sources), frames, hop) ** 2).sum(axis=2)
+    per_source = energy[:, both[first : first + frames]].sum(axis=1)
+    total = float(per_source.sum())
+    if total <= 0:
+        return segments, []
+    weak = 1.0 - float(per_source.max()) / total
+    if weak >= max_weak_share:
+        return segments, []
+    keep, drop = (a, b) if seconds_a >= seconds_b else (b, a)
+    merge = {"from": drop, "into": keep, "reason": "one_voice", "weak_share": round(weak, 4)}
+    return rename_labels(segments, {drop: keep}), [merge]
 
 
 def other_speaker(segments: list[DiarizationSegment], speaker: str, span: TimeSpan) -> str | None:

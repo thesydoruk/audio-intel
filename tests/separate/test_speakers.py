@@ -14,6 +14,7 @@ from audio_intel.separate.pipeline.orchestrator import SpeakerExtractPipeline
 from audio_intel.separate.pipeline.speakers import (
     clean_labels,
     label_activity,
+    one_voice_overlaps,
     other_speaker,
     rename_labels,
     solo_frames,
@@ -118,6 +119,49 @@ def test_clean_labels_thresholds_can_switch_each_step_off():
     audio, segments = _three_label_scene()
     cleaned, _ = clean_labels(audio, SR, segments, _embed(), min_label_s=0.0, merge_similarity=1.1)
     assert {s.local_speaker for s in cleaned} == {"a", "b", "c", "d"}
+
+
+# --------------------------------------------------- one voice in a short take
+def _one_source(clip: np.ndarray) -> np.ndarray:
+    """A separator that hears one voice: all of it in the first source."""
+    return np.stack([clip, np.zeros_like(clip)])
+
+
+def _two_sources(clip: np.ndarray) -> np.ndarray:
+    """A separator that hears two voices: the take split evenly between two sources."""
+    return np.stack([0.5 * clip, 0.5 * clip + 0.01])
+
+
+SHORT_TAKE = [_seg("a", 0.1, 1.2), _seg("b", 0.6, 1.6)]  # a bark split in two, 0.6 s shared
+
+
+def test_one_voice_overlaps_joins_a_split_voice_in_a_short_take():
+    audio = _tone(150, 2.0)
+    cleaned, merges = one_voice_overlaps(audio, SR, SHORT_TAKE, _one_source)
+    assert [(s.local_speaker, s.span.start, s.span.end) for s in cleaned] == [("a", 0.1, 1.6)]
+    assert merges[0]["from"] == "b" and merges[0]["into"] == "a"
+    assert merges[0]["reason"] == "one_voice" and merges[0]["weak_share"] < 0.02
+
+
+def test_one_voice_overlaps_keeps_two_voices_talking_at_once():
+    audio = _tone(150, 2.0)
+    cleaned, merges = one_voice_overlaps(audio, SR, SHORT_TAKE, _two_sources)
+    assert cleaned == SHORT_TAKE and merges == []
+
+
+def test_one_voice_overlaps_leaves_hand_overs_long_labels_and_three_voices_alone():
+    audio = _tone(150, 4.0)
+    hand_over = [_seg("a", 0.1, 1.0), _seg("b", 1.0, 1.9)]
+    assert one_voice_overlaps(audio, SR, hand_over, _one_source) == (hand_over, [])
+    # a label of min_label_s or more: the cleanup's own rules decide, not this one
+    long_a = [_seg("a", 0.0, 2.5), _seg("b", 2.0, 3.0)]
+    assert one_voice_overlaps(audio, SR, long_a, _one_source) == (long_a, [])
+    # a sliver of shared frames is not enough to judge
+    sliver = [_seg("a", 0.1, 1.0), _seg("b", 0.9, 1.9)]
+    assert one_voice_overlaps(audio, SR, sliver, _one_source) == (sliver, [])
+    # three labels: two separator sources do not stand for three voices
+    three = [*SHORT_TAKE, _seg("c", 1.7, 2.5)]
+    assert one_voice_overlaps(audio, SR, three, _one_source) == (three, [])
 
 
 def test_rename_labels_joins_turns_that_touch():
@@ -334,3 +378,77 @@ def test_label_cleanup_runs_in_the_pipeline(tmp_path: Path):
     assert len(off.speaker_files) == 2 and len(on.speaker_files) == 1
     assert len(_extra(on)["label_merges"]) == 1
     assert [(s.span.start, s.span.end) for s in on.segments] == [(0.5, 3.0), (4.0, 7.0)]
+
+
+class _OneVoiceSeparator(BlindSeparationTSE):
+    """A separator that hears one voice in whatever it is given, and remembers what that was."""
+
+    name = "one_voice"
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.pieces: list[np.ndarray] = []
+
+    def _load_model(self) -> object:
+        return object()
+
+    def _separate_sources(self, piece: np.ndarray) -> np.ndarray:
+        self.pieces.append(piece)
+        return np.stack([piece, np.zeros_like(piece)])
+
+
+class _NoModelSeparator(_OneVoiceSeparator):
+    def _load_model(self) -> object:
+        raise RuntimeError("no weights")
+
+
+def test_the_separator_can_be_asked_for_its_sources_alone():
+    tse = _OneVoiceSeparator({}, device="cpu")
+    sources = tse.separate(_tone(150, 0.5, amp=0.03))
+    assert sources.shape == (2, SR // 2)
+    # The separator gets the clip at a level it was trained on, however quiet the take is.
+    assert abs(float(np.abs(tse.pieces[0]).max()) - 0.9) < 1e-3
+    assert _NoModelSeparator({}, device="cpu").separate(_tone(150, 0.5)) is None
+
+
+SPLIT_BARK = [("x", 0.1, 1.2), ("y", 0.6, 1.6)]
+
+
+def _short_take(path: Path) -> None:
+    sr = 48000
+    t = np.arange(2 * sr, dtype=np.float32) / sr
+    audio = np.zeros_like(t)
+    audio[sr // 10 : int(1.6 * sr)] = 0.2 * np.sin(2 * np.pi * 150 * t[: int(1.6 * sr) - sr // 10])
+    sf.write(path, audio, sr)
+
+
+def test_a_short_take_the_diarizer_split_in_two_is_one_speaker(tmp_path: Path):
+    """A bark too short for voice profiles: the separator says the two labels are one voice."""
+    wav = tmp_path / "bark.wav"
+    _short_take(wav)
+    cleanup = {"diarization": {"cleanup": {"enabled": True}}}
+
+    pipeline = _pipeline(tmp_path, turns=SPLIT_BARK, **cleanup)
+    pipeline._tse = _OneVoiceSeparator({}, embedder=pipeline.embedder(), device="cpu")
+    result = pipeline.run(wav, tmp_path / "on")
+    assert len(result.speaker_files) == 1
+    assert [(s.span.start, s.span.end) for s in result.segments] == [(0.1, 1.6)]
+    (merge,) = _extra(result)["label_merges"]
+    assert merge["reason"] == "one_voice" and merge["from"] == "y" and merge["into"] == "x"
+
+    # Switched off, or with an extractor that does not separate, the labels stay as they came.
+    switched_off = {"diarization": {"cleanup": {"enabled": True, "one_voice_share": 0}}}
+    off = _pipeline(tmp_path, turns=SPLIT_BARK, **switched_off)
+    off._tse = _OneVoiceSeparator({}, embedder=off.embedder(), device="cpu")
+    assert len(off.run(wav, tmp_path / "off").speaker_files) == 2
+    wiener = _pipeline(tmp_path, turns=SPLIT_BARK, **cleanup)
+    assert len(wiener.run(wav, tmp_path / "wiener").speaker_files) == 2
+
+
+def test_the_one_voice_check_does_not_load_the_separator_for_a_long_recording(tmp_path: Path):
+    wav = tmp_path / "mix.wav"
+    _two_turn_file(wav, 110, 1800)
+    pipeline = _pipeline(tmp_path, diarization={"cleanup": {"enabled": True}})
+    pipeline._tse = _OneVoiceSeparator({}, embedder=pipeline.embedder(), device="cpu")
+    assert len(pipeline.run(wav, tmp_path / "out").speaker_files) == 2
+    assert not pipeline._tse.loaded

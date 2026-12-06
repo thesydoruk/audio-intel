@@ -83,7 +83,7 @@ docker run -d --name audio-intel --gpus all --restart unless-stopped \
   -v audio-intel-jobs:/var/lib/jobs \
   -e HF_HOME=/var/lib/whisper -e TORCH_HOME=/var/lib/whisper/torch \
   -e JOBS_DIR=/var/lib/jobs \
-  ghcr.io/thesydoruk/audio-intel:3.2.0
+  ghcr.io/thesydoruk/audio-intel:3.2.1
 ```
 
 The named volumes keep downloaded models (Whisper, pyannote, BEATs, the separation models) and separation
@@ -95,7 +95,7 @@ curl http://localhost:8080/health
 ```
 
 ```json
-{"status": "ok", "version": "3.2.0", "model": "large-v3", "diarization_enabled": false,
+{"status": "ok", "version": "3.2.1", "model": "large-v3", "diarization_enabled": false,
  "speaker_embedding_model": null, "alignment_enabled": false}
 ```
 
@@ -226,7 +226,7 @@ delete the downloaded models:
 
 ```bash
 docker rm -f audio-intel
-docker rmi ghcr.io/thesydoruk/audio-intel:3.2.0
+docker rmi ghcr.io/thesydoruk/audio-intel:3.2.1
 docker volume rm audio-intel-models audio-intel-jobs   # models and jobs (optional)
 ```
 

@@ -31,7 +31,12 @@ from audio_intel.separate.models.registry import (
     build_tse,
 )
 from audio_intel.separate.pipeline.metadata import build_summaries, write_metadata, write_rttm
-from audio_intel.separate.pipeline.speakers import clean_labels, other_speaker, solo_vectors
+from audio_intel.separate.pipeline.speakers import (
+    clean_labels,
+    one_voice_overlaps,
+    other_speaker,
+    solo_vectors,
+)
 from audio_intel.separate.report.html_report import write_html_report
 from audio_intel.separate.stitching.stitcher import TrackStitcher
 from audio_intel.separate.tracking.assigner import GlobalSpeakerTracker, LocalSpeakerStats
@@ -745,6 +750,24 @@ class SpeakerExtractPipeline:
 
         return embed
 
+    def _separate_fn(self, sr: int) -> Callable[[np.ndarray], np.ndarray | None]:
+        """The TSE backend's own separator on the analysis signal; loaded when first asked.
+
+        Returns None for a backend that does not separate (``adaptive_wiener``, ``wesep``,
+        ``stub``), one that works at another rate, or one whose model did not load.
+        """
+
+        def separate(clip: np.ndarray) -> np.ndarray | None:
+            tse = self.tse()
+            run = getattr(tse, "separate", None)
+            if run is None or int(getattr(tse, "model_sample_rate", 0)) != sr:
+                return None
+            tse.ensure_loaded()
+            with self._gpu():
+                return run(clip)
+
+        return separate
+
     def _solo_settings(self) -> dict[str, float]:
         solo = self.cfg.get("embeddings", {}).get("solo") or {}
         return {
@@ -777,6 +800,19 @@ class SpeakerExtractPipeline:
             merge_similarity=float(clean_cfg.get("merge_similarity", 0.6)),
             **self._solo_settings(),
         )
+        share = float(clean_cfg.get("one_voice_share", 0.0))
+        if share > 0:
+            cleaned, more = one_voice_overlaps(
+                speech16,
+                sr,
+                cleaned,
+                self._separate_fn(sr),
+                min_label_s=float(clean_cfg.get("min_label_seconds", 2.0)),
+                max_weak_share=share,
+                min_overlap_s=float(clean_cfg.get("one_voice_min_overlap", 0.2)),
+                min_overlap_part=float(clean_cfg.get("one_voice_min_part", 1 / 3)),
+            )
+            merges = merges + more
         if merges:
             extra["label_merges"] = merges
             log_cb(f"Diarization: {len(merges)} label(s) merged into another speaker")

@@ -54,10 +54,18 @@ diarization:
   # a label with less than min_label_seconds of speech in all joins the label whose
   # voice is nearest, then two labels whose voice profiles (solo frames, below) are at
   # least merge_similarity alike become one.
+  # In a take where no label reaches min_label_seconds (a bark, a short reply) nothing
+  # has a profile; there two labels that share frames where the TSE backend's separator
+  # hears one voice (its weaker source under one_voice_share of the energy; the shared
+  # part at least one_voice_min_overlap seconds and one_voice_min_part of the shorter
+  # label) become one. 0 switches this off; it needs a separating TSE (mossformer2, sepformer).
   cleanup:
     enabled: true
     min_label_seconds: 2.0
     merge_similarity: 0.6
+    one_voice_share: 0.02
+    one_voice_min_overlap: 0.2
+    one_voice_min_part: 0.333
 
 chunking:
   # Used by diarization.mode=chunked (and always for the chunked identity tracker)

@@ -94,6 +94,21 @@ and of 28 one-speaker control scenes with noise, music or effects, 4 come out as
 Both sets are synthetic: clean lines at similar levels, no reverb, no shouting. Real recordings
 were run too, but there is no truth to score them against.
 
+Short takes were measured apart (3.2.1): 284 lines of one creature voice from a game, 1.3 to
+3.5 s each, one speaker a file by construction. Five came out as two speakers. The diarizer
+itself gives such a line to two labels, either both at once or handing it over part-way, and
+no label is long enough for a voice profile, so the cleanup above has nothing to merge by:
+between pieces this short the embeddings do not tell the same voice from another (median
+cosine 0.02 against 0.03). What does tell is the overlap separator on the frames the two
+labels share: with one voice its weaker source holds 0 to 0.6 % of the energy there, with two
+real voices over 1 % in all but 3 of 280 windows. The one-voice rule
+(`diarization.cleanup.one_voice_*`) reads that and joins four of the five; on 736 short windows
+cut from sets C and V it merges nothing, and sets C and V, the controls and the
+real recordings come out as before. Its thresholds rest on those four takes and on synthetic
+overlaps, not on real short recordings of two people talking at once. Left as they were: a
+take whose second label only follows the first (a line, then a laugh: one of the 284), and
+growls the diarizer does not take for speech at all (two of the 284 get no speaker).
+
 ## Explicit non-choices
 
 - **Blind fixed-N separation for the whole file** (MossFormer2_SS_16K etc.): cannot keep identities over

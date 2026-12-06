@@ -26,7 +26,7 @@ There is no standalone command-line entry point.
 # gated pyannote repository the voice-profile model comes from
 docker run --rm --gpus all -p 8080:8080 -e HF_TOKEN=hf_xxx \
   -v audio-intel-models:/var/lib/whisper -v audio-intel-jobs:/var/lib/jobs \
-  ghcr.io/thesydoruk/audio-intel:3.2.0
+  ghcr.io/thesydoruk/audio-intel:3.2.1
 
 curl -F "file=@recording.mp4" -F separate=true http://localhost:8080/v1/audio/transcriptions
 #   → 202 {"id": "<id>", "status": "queued", "url": "/v1/jobs/<id>"}
@@ -89,9 +89,17 @@ an overlap is theirs. It learns the voices from the recording itself
 - **Labels.** The diarizer labels every frame. Labels that are not speakers of their own are
   merged first (`diarization.cleanup`): a label with less than `min_label_seconds` (2 s) of
   speech in all joins the label whose voice is nearest, then two labels whose profiles are at
-  least `merge_similarity` (0.6) alike become one. `metadata.json` lists what was merged
-  under `extra.label_merges`, by the diarizer's own label names (the tracks are numbered
-  by speech time afterwards).
+  least `merge_similarity` (0.6) alike become one. A take where no label reaches
+  `min_label_seconds` (a bark, a one-word reply) has no profile to compare, and the diarizer
+  now and then gives such a line to two labels at once. There the overlap separator is asked
+  instead: when the take has exactly two labels, they share at least `one_voice_min_overlap`
+  (0.2 s) and `one_voice_min_part` (a third) of the shorter one, and the weaker of the
+  separator's two sources holds less than `one_voice_share` (2 %) of the energy of the shared
+  frames, one voice is talking and the shorter label joins the longer. Two labels that only
+  follow each other are left alone: the separator puts consecutive voices into one source and
+  cannot tell them apart. `metadata.json` lists what was merged under `extra.label_merges`
+  (`reason`: `short`, the similarity of the two profiles, or `one_voice`), by the diarizer's
+  own label names (the tracks are numbered by speech time afterwards).
 - **Profiles.** A speaker's profile is the mean embedding of the audio where they talk
   **alone**: every frame the diarizer gives to them and to nobody else within
   `embeddings.solo.margin` (0.25 s), joined and embedded in 3 s pieces. A whole turn is not
@@ -153,7 +161,7 @@ Keys worth knowing:
 | `separation.bed.*`                         | the gate above: `threshold_db`, `hold_ms`, `fade_ms`                                                                          |
 | `separation.write_speech_stem`             | keep `_speech_48k.wav` (the vocals stem) among the outputs                                                                    |
 | `diarization.backend`                      | `nemotron3` (default) / `pyannote_community1` (the previous default; borrows the service's loaded pipeline)                   |
-| `diarization.cleanup.*`                    | merging of labels that are not speakers of their own: `enabled`, `min_label_seconds`, `merge_similarity`                      |
+| `diarization.cleanup.*`                    | merging of labels that are not speakers of their own: `enabled`, `min_label_seconds`, `merge_similarity`, `one_voice_*`       |
 | `diarization.num_speakers` / `min` / `max` | constrain pyannote when the cast is known; Nemotron-3 takes no such hints and ignores them                                    |
 | `diarization.mode`                         | `full` = one pass over the whole file (default); `chunked` = 45 s chunks + identity re-linking                                |
 | `embeddings.profile_source`                | `solo_frames` (default: profiles from the frames where a speaker talks alone) / `turns` (whole clean turns)                   |
