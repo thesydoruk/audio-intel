@@ -25,7 +25,25 @@ def main(argv: list[str] | None = None) -> None:
         level=getattr(logging, cfg.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    uvicorn.run(app, host="0.0.0.0", port=cfg.port, log_level=cfg.log_level.lower())
+    uvicorn.run(app, **uvicorn_options(cfg))
+
+
+def uvicorn_options(cfg) -> dict:
+    """Server settings from the config: one process (it holds the models), tuned limits.
+
+    ``limit_concurrency`` answers ``503`` past that many open connections (0 = no
+    cap); ``backlog`` is the listen queue; ``timeout_keep_alive`` closes idle
+    keep-alive connections. uvloop and httptools are used when installed
+    (``uvicorn[standard]``).
+    """
+    return {
+        "host": "0.0.0.0",
+        "port": cfg.port,
+        "log_level": cfg.log_level.lower(),
+        "limit_concurrency": cfg.http_limit_concurrency or None,
+        "backlog": cfg.http_backlog,
+        "timeout_keep_alive": cfg.http_keepalive_s,
+    }
 
 
 if __name__ == "__main__":

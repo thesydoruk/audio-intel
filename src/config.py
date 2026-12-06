@@ -142,6 +142,13 @@ class Config:
     hf_token: str | None
     port: int
     log_level: str
+    # HTTP front: upload cap, worker threads for blocking handlers, uvicorn limits.
+    max_upload_mb: int
+    upload_dir: str
+    http_threads: int
+    http_limit_concurrency: int
+    http_backlog: int
+    http_keepalive_s: float
     # WhisperX CTC alignment (optional; gated by per-request `align` flag).
     alignment_enabled: bool
     alignment_device: str | None
@@ -261,6 +268,13 @@ def load_config() -> Config:
         hf_token=hf_token_raw or None,
         port=_int("AUDIO_INTEL_PORT", 8080),
         log_level=_str("LOG_LEVEL", "INFO"),
+        max_upload_mb=max(0, _int("MAX_UPLOAD_MB", 4096)),
+        upload_dir=_str("UPLOAD_DIR", "")
+        or os.path.join(_str("JOBS_DIR", "./data/jobs"), "uploads"),
+        http_threads=max(4, min(_int("HTTP_THREADS", 40), 1024)),
+        http_limit_concurrency=max(0, _int("HTTP_LIMIT_CONCURRENCY", 0)),
+        http_backlog=max(16, _int("HTTP_BACKLOG", 2048)),
+        http_keepalive_s=max(1.0, _float("HTTP_KEEPALIVE_S", 5.0)),
         alignment_enabled=_bool("WORD_ALIGN_ENABLED", False),
         alignment_device=_str("WORD_ALIGN_DEVICE", "") or None,
         alignment_model=_str("WORD_ALIGN_MODEL", "") or None,

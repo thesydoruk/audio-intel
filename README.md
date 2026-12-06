@@ -291,6 +291,8 @@ over `.env`. Every variable is documented with its values and effect in
 | `SEPARATE_EMBEDDINGS`      | `wespeaker` | Voice model of the separation pipeline: `wespeaker` reuses the service's, `speechbrain_ecapa` loads a second one |
 | `JOBS_RESULT_TTL_H`        | `24`        | Hours a finished job's tracks and result are kept                                                                |
 | `MAX_QUEUED_REQUESTS`      | `8`         | Requests allowed to wait; beyond that the server answers `503`                                                   |
+| `MAX_UPLOAD_MB`            | `4096`      | Largest upload; past it the answer is `413` (0 = no limit)                                                       |
+| `HTTP_LIMIT_CONCURRENCY`   | `0`         | Open connections served at once, `503` past it (0 = no limit); also `HTTP_BACKLOG`, `HTTP_KEEPALIVE_S`           |
 | `ASR_PARALLEL_WORKERS`     | `1`         | Whisper decode workers per request: faster on long files, a little more VRAM                                     |
 | `ASR_BATCH_WINDOWS`        | `8`         | Whisper windows of concurrent requests decoded in one call (1 = each on its own)                                 |
 | `SPEAKERS_ENABLED`         | `0`         | Load diarization (needs `HF_TOKEN`, see above)                                                                   |
@@ -412,8 +414,14 @@ OpenAI-compatible multipart endpoint. **One file per request.**
 A post-ASR stage runs only when it is enabled on the server (`*_ENABLED=1`) **and** requested
 (`=true`). Asking for a stage the server has disabled is not an error; it is skipped.
 
-Errors: `400` for an unknown `language` code or malformed fields, `503` with `Retry-After`
+Errors: `400` for an unknown `language` code or a malformed body, `422` for a missing
+`file` or a field of the wrong type, `413` past `MAX_UPLOAD_MB`, `503` with `Retry-After`
 when more than `MAX_QUEUED_REQUESTS` requests are already waiting for a slot.
+
+A request takes its place in line when its file starts uploading, so a full line answers
+`503` before the file is sent. Send the form fields before `file` (curl `-F` order; the
+OpenAI SDK and httpx already do): a `separate=true` that arrives after the file can only be
+routed once the whole file is in. A queued request whose client disconnects leaves the line.
 
 The API has no authentication: run it on a trusted network or behind a reverse proxy that
 adds one.
@@ -495,6 +503,9 @@ file name, the `params` it was queued with, `error` for a failed job and, once d
 `tracks` naming the files `GET /v1/jobs/{id}/files/{name}` serves (`speakers`, `background`,
 `speech`, `master`, `rttm`, `metadata`). Files are served only once the job is `done`.
 `GET /v1/jobs?limit=50` lists recent jobs (up to 500) without results.
+
+`GET /v1/jobs/{id}` sends an `ETag`. Poll with `If-None-Match: <that etag>` and the answer
+is `304` with no body until the job changes, so polling many jobs stays cheap.
 
 - `diarize` and `response_format` are ignored for a job: speakers come from the separation,
   and the result is always JSON.
@@ -619,6 +630,38 @@ separate=true → JOBS_DIR/<id>/ → batch lane (BATCH_CONCURRENT_JOBS)
 
 Every GPU stage of a job takes a GPU token at batch priority, so interactive requests get the
 card first at each stage boundary. A job's stage cache lives in `JOBS_DIR/cache`.
+
+### Many clients at once
+
+The GPU sets the throughput: `MAX_CONCURRENT_REQUESTS` files at a time. Everything else is
+built so that many more clients can be connected, waiting or polling without slowing those
+down:
+
+- **Waiting is cheap.** A queued request waits on the event loop and holds no server thread.
+  Only running requests take a thread. `/health`, job polls and downloads stay responsive
+  with a full line.
+- **Rejection is early.** A request takes its place in line when its file starts uploading.
+  With the line full, the client gets `503` before sending the file. Uploads go to
+  `UPLOAD_DIR` in one write, and `MAX_UPLOAD_MB` caps them.
+- **Polling is cheap.** Job routes run in worker threads and never block the event loop.
+  SQLite runs in WAL mode with a separate read connection. `GET /v1/jobs/{id}` answers
+  `304` to `If-None-Match`. Expired jobs are swept by a background thread every minute.
+- **One process per GPU.** Do not run several uvicorn workers: each would load its own copy
+  of every model. To serve more, run more instances (one per GPU or host) behind a load
+  balancer, and route by the `requests` and `batch` figures in `/health`.
+
+For untrusted or slow networks, put a reverse proxy in front. It holds slow clients so they
+cannot tie up the service's connections. A starting point for nginx:
+
+```nginx
+client_max_body_size 4g;          # match MAX_UPLOAD_MB
+proxy_request_buffering on;       # nginx takes the whole upload before the service sees it
+proxy_read_timeout 3600s;         # long files take a while to transcribe
+```
+
+With `proxy_request_buffering on`, nginx takes the whole file before the service sees the
+request, so the early `503` comes after the upload. Turn it off if early rejection matters
+more than protection from slow clients.
 
 ## Troubleshooting
 

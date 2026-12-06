@@ -72,6 +72,11 @@ class BatchLane:
                 return "running"
         return None
 
+    def has_room(self) -> bool:
+        """Whether :meth:`submit` would take one more job right now (a hint, not a claim)."""
+        with self._cond:
+            return len(self._queue) < self.queue_max
+
     def is_running(self, job_id: str) -> bool:
         with self._cond:
             return job_id in self._running

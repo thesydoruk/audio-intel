@@ -1,7 +1,15 @@
-"""What the HTTP layer talks to: submit, poll, download, cancel, and the janitor."""
+"""What the HTTP layer talks to: submit, poll, download, cancel, and the janitor.
+
+Everything here blocks (SQLite, the file system), so the HTTP layer calls it
+from worker threads, never from the event loop. The janitor runs on its own
+thread: deleting expired job directories can take seconds and must not land in
+whichever request happened to come in after the TTL ran out.
+"""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
 import shutil
@@ -19,6 +27,9 @@ log = logging.getLogger("audio-intel")
 
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
+# How often the janitor looks for expired jobs and stale cache entries.
+PURGE_INTERVAL_S = 60.0
+
 
 class JobService:
     def __init__(self, cfg: Any, transcriber: Any, *, clock=time.time) -> None:
@@ -35,7 +46,12 @@ class JobService:
         )
         self._purge_lock = threading.Lock()
         self._last_purge = 0.0
+        self._janitor_stop = threading.Event()
+        self._janitor = threading.Thread(
+            target=self._janitor_loop, name="jobs-janitor", daemon=True
+        )
         self.lane.start()
+        self._janitor.start()
         log.info(
             "Batch lane started (workers=%d, queue=%d, jobs in %s, results kept %.0fh)",
             self.lane.workers,
@@ -45,13 +61,18 @@ class JobService:
         )
 
     def close(self) -> None:
+        self._janitor_stop.set()
+        self._janitor.join(timeout=5)
         self.lane.stop()
         self.store.close()
+
+    def has_room(self) -> bool:
+        """Whether a separation job would be queued right now (checked before an upload)."""
+        return self.lane.has_room()
 
     # ---------------------------------------------------------------- submit
     def submit_separation(self, upload_path: str | Path, filename: str, params: dict) -> Any:
         """Move an uploaded file into a new job and queue it; raises BatchBusyError."""
-        self.purge()
         suffix = Path(filename or "").suffix.lower() or Path(str(upload_path)).suffix or ".bin"
         if not _SAFE_NAME.match(suffix.lstrip(".") or "bin"):
             suffix = ".bin"
@@ -100,8 +121,39 @@ class JobService:
                 body["result"] = result
         return body
 
+    def render(
+        self, job_id: str, if_none_match: str | None = None
+    ) -> tuple[bytes | None, str] | None:
+        """``GET /v1/jobs/{id}``: JSON bytes and a weak ETag; ``None`` for an unknown job.
+
+        The bytes are ``None`` when ``if_none_match`` already names the current
+        ETag, so a client polling with it costs one row read and one ``stat``.
+        The ETag covers the row and the result file's size and mtime. The stored
+        result is spliced in as written instead of being parsed and serialized
+        again on every poll.
+        """
+        job = self.store.get(job_id)
+        if job is None:
+            return None
+        public = json.dumps(job.to_public(), ensure_ascii=False, separators=(",", ":"))
+        digest = hashlib.sha1(public.encode("utf-8"))
+        result_path = self.store.result_path(job_id) if job.status == "done" else None
+        if result_path is not None:
+            try:
+                st = result_path.stat()
+                digest.update(f"|{st.st_size}|{st.st_mtime_ns}".encode())
+            except FileNotFoundError:
+                result_path = None
+        etag = f'W/"{digest.hexdigest()[:20]}"'
+        if if_none_match is not None and etag in {t.strip() for t in if_none_match.split(",")}:
+            return None, etag
+        body = public.encode("utf-8")
+        raw = self.store.read_result_bytes(job_id) if result_path is not None else None
+        if raw is not None:
+            body = body[:-1] + b',"result":' + raw.strip() + b"}"
+        return body, etag
+
     def list(self, limit: int = 50) -> list[dict[str, Any]]:
-        self.purge()
         return [job.to_public() for job in self.store.list(limit)]
 
     def file_path(self, job_id: str, name: str) -> Path | None:
@@ -131,6 +183,13 @@ class JobService:
         return True
 
     # -------------------------------------------------------------- janitor
+    def _janitor_loop(self) -> None:
+        while not self._janitor_stop.wait(PURGE_INTERVAL_S):
+            try:
+                self.purge()
+            except Exception:  # noqa: BLE001 — a failed sweep is retried on the next tick
+                log.exception("Job janitor sweep failed")
+
     def purge(self, now: float | None = None) -> list[str]:
         now = self._clock() if now is None else now
         with self._purge_lock:
